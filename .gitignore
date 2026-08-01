@@ -1,0 +1,8 @@
+.venv/
+.deps/
+__pycache__/
+*.py[cod]
+~$*.docx
+*.md
+*.docx
+!README.md
