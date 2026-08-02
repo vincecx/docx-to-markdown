@@ -29,7 +29,7 @@ instead of silently changing its meaning.
 ## Intentional fidelity limits
 
 - Images are never copied. DOCX images become `[Image omitted]`; Markdown
-  images become `[Image omitted + image-path]`. Captions remain ordinary text.
+  images become `[Image omitted (image-path)]`. Captions remain ordinary text.
 - DOCX comments, tracked changes, headers/footers, page layout, text boxes,
   and EndNote field metadata are not preserved. EndNote citations retain only
   their visible text.

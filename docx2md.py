@@ -65,18 +65,94 @@ def latex_escape_text(value: str) -> str:
     return value.replace("\\", r"\textbackslash{}").replace("{", r"\{").replace("}", r"\}")
 
 
+def sequence_field_info(node: etree._Element) -> tuple[str, tuple[int, int] | None] | None:
+    """Return a visible `SEQ eq` label and, when present, its direct-run span."""
+    children = list(node)
+    for begin, child in enumerate(children):
+        if etree.QName(child).localname != "r":
+            continue
+        field = child.find(f"{W}fldChar")
+        if field is None or field.get(f"{W}fldCharType") != "begin":
+            continue
+        separate = end = None
+        for index in range(begin + 1, len(children)):
+            run = children[index]
+            if etree.QName(run).localname != "r":
+                break
+            marker = run.find(f"{W}fldChar")
+            marker_type = marker.get(f"{W}fldCharType") if marker is not None else None
+            if marker_type == "separate":
+                separate = index
+            elif marker_type == "end":
+                end = index
+                break
+        if separate is None or end is None:
+            continue
+        instruction = "".join(text_of(run) for run in children[begin + 1 : separate])
+        if not re.search(r"\bSEQ\s+eq\b", instruction, re.IGNORECASE):
+            continue
+
+        first = begin
+        while first > 0 and etree.QName(children[first - 1]).localname == "r":
+            first -= 1
+        prefix = "".join(text_of(run) for run in children[first:begin])
+        suffix_end = end + 1
+        while suffix_end < len(children) and etree.QName(children[suffix_end]).localname == "r":
+            suffix_end += 1
+        suffix = "".join(text_of(run) for run in children[end + 1 : suffix_end])
+        result = "".join(text_of(run) for run in children[separate + 1 : end])
+
+        # A number at equation level is normally prefixed with `#` or `#(`.
+        # Without it, this is the compact field nested inside a delimiter.
+        marker = prefix.rfind("#")
+        label_prefix = prefix[marker + 1 :] if marker >= 0 else prefix
+        label = (label_prefix + result + suffix).strip().strip("()")
+        if label:
+            return label, (first, suffix_end) if marker >= 0 else None
+    return None
+
+
 class OmmlToLatex:
     """Translate the portable subset of OMML used by Word's equation editor."""
 
     def __init__(self, report: Report):
         self.report = report
 
+    @staticmethod
+    def _is_equation_number(node: etree._Element) -> bool:
+        """Return whether a delimiter contains a Word SEQ equation field."""
+        return etree.QName(node).localname == "d" and bool(
+            node.xpath('.//w:fldChar[@w:fldCharType="begin"]', namespaces=NS)
+        )
+
+    def _children(self, node: etree._Element) -> str:
+        """Convert children while dropping an adjacent Word equation label."""
+        pieces: list[str] = []
+        field_info = sequence_field_info(node)
+        span = field_info[1] if field_info is not None else None
+        for index, child in enumerate(node):
+            if span is not None and span[0] <= index < span[1]:
+                continue
+            if self._is_equation_number(child):
+                # Word writes display labels as `#(S SEQ eq 5a)`.  The label
+                # is emitted outside the math fence by display_math_markdown.
+                if pieces and pieces[-1].endswith("#"):
+                    pieces[-1] = pieces[-1][:-1]
+                continue
+            pieces.append(self.convert(child))
+        return "".join(pieces)
+
     def convert(self, node: etree._Element) -> str:
         name = etree.QName(node).localname
         if name in {"oMath", "oMathPara", "e", "num", "den", "sub", "sup", "deg", "fName", "lim", "limLow", "limUpp"}:
-            return "".join(self.convert(child) for child in node)
+            return self._children(node)
         if name == "r":
-            return text_of(node)
+            value = text_of(node)
+            # Word stores prose within an equation (such as `for pure water`)
+            # in ordinary math runs.  TeX discards its spaces unless it is
+            # explicitly typeset as text.
+            is_prose = bool(re.search(r"[A-Za-z]{2,}(?:[- ][A-Za-z]{2,})+", value))
+            return rf"\text{{{latex_escape_text(value)}}}" if is_prose else value
         if name == "f":
             num = node.find(f"{M}num")
             den = node.find(f"{M}den")
@@ -120,27 +196,74 @@ class OmmlToLatex:
             end = props.find(f"{M}endChr") if props is not None else None
             left = begin.get(f"{M}val") if begin is not None else "("
             right = end.get(f"{M}val") if end is not None else ")"
-            return left + "".join(self.convert(e) for e in node.findall(f"{M}e")) + right
+            body = "".join(self.convert(e) for e in node.findall(f"{M}e"))
+            # Word can use a delimiter with only an opening brace for a
+            # cases-like expression.  A literal `{` opens a TeX group and
+            # causes an EOF error, so write an explicit invisible right side.
+            if left and not right:
+                escaped_left = r"\{" if left == "{" else left
+                return rf"\left{escaped_left}{body}\right."
+            if right and not left:
+                escaped_right = r"\}" if right == "}" else right
+                return rf"\left.{body}\right{escaped_right}"
+            return left + body + right
         if name == "m":
             rows = []
             for row in node.findall(f"{M}mr"):
                 rows.append(" & ".join(self.convert(e) for e in row.findall(f"{M}e")))
             return r"\begin{matrix}" + r" \\ ".join(rows) + r"\end{matrix}"
-        if name in {"bar", "acc", "groupChr", "box", "borderBox", "phant", "eqArr"}:
+        if name == "eqArr":
+            rows = [self.convert(row) for row in node.findall(f"{M}e")]
+            return r"\begin{aligned}" + r" \\ ".join(rows) + r"\end{aligned}"
+        if name in {"bar", "acc", "groupChr", "box", "borderBox", "phant"}:
             body = node.find(f"{M}e")
             if body is not None:
                 return self.convert(body)
         # Properties are deliberately ignored: they control visual layout, not meaning.
-        if name.endswith("Pr") or name in {"ctrlPr", "argPr"}:
+        if name.endswith("Pr") or name in {"ctrlPr", "argPr", "bookmarkStart", "bookmarkEnd"}:
             return ""
         raw = text_of(node)
         self.report.add("unsupported OMML", f"Unsupported OMML node <m:{name}> was emitted as Unicode math: {raw!r}")
         return raw
 
 
+def equation_number(node: etree._Element) -> str | None:
+    """Extract a Word `SEQ eq` field result from an OMML display equation.
+
+    Word keeps the visible equation label split between normal math runs and a
+    field result, for example `S`, `SEQ eq`, `5`, `a`.  Markdown renderers
+    cannot parse that field code inside TeX, so retain its displayed value as
+    text outside the equation instead.
+    """
+    for container in node.xpath(".//m:e", namespaces=NS):
+        field_info = sequence_field_info(container)
+        if field_info is not None:
+            return field_info[0]
+    return None
+
+
+def display_math_markdown(node: etree._Element, converter: OmmlToLatex) -> str:
+    latex = converter.convert(node).strip()
+    label = equation_number(node)
+    if label:
+        return f"\n$$\n{latex}\n$$\n\nEquation ({label})\n"
+    return f"\n$$\n{latex}\n$$\n"
+
+
 def inline_markdown(node: etree._Element, report: Report) -> str:
     pieces: list[str] = []
     converter = OmmlToLatex(report)
+
+    pending_value: list[str] = []
+    pending_style: tuple[bool, bool] | None = None
+
+    def flush_text() -> None:
+        nonlocal pending_style
+        if pending_style is not None and pending_value:
+            pieces.append(apply_markdown_emphasis("".join(pending_value), *pending_style))
+        pending_value.clear()
+        pending_style = None
+
     for child in node:
         tag = etree.QName(child).localname
         if tag == "r":
@@ -160,26 +283,50 @@ def inline_markdown(node: etree._Element, report: Report) -> str:
             rpr = child.find(f"{W}rPr")
             bold = rpr is not None and rpr.find(f"{W}b") is not None
             italic = rpr is not None and rpr.find(f"{W}i") is not None
-            pieces.append(apply_markdown_emphasis(value, bold, italic))
+            style = (bold, italic)
+            if pending_style is not None and pending_style != style:
+                flush_text()
+            pending_style = style
+            pending_value.append(value)
         elif tag == "hyperlink":
+            flush_text()
             pieces.append(inline_markdown(child, report))
         elif tag == "oMath":
+            flush_text()
             pieces.append(f"${converter.convert(child)}$")
         elif tag == "oMathPara":
-            pieces.append(f"\n$$\n{converter.convert(child)}\n$$\n")
+            flush_text()
+            pieces.append(display_math_markdown(child, converter))
         elif tag == "drawing":
+            flush_text()
             pieces.append(image_placeholder())
             report.add("images omitted")
         elif tag in {"bookmarkStart", "bookmarkEnd", "proofErr", "fldChar", "instrText", "commentRangeStart", "commentRangeEnd"}:
             continue
         else:
+            flush_text()
             pieces.append(inline_markdown(child, report))
+    flush_text()
     return "".join(pieces)
 
 
 def style_heading(style: str) -> int | None:
     match = re.fullmatch(r"Heading ?([1-6])", style, re.IGNORECASE)
     return int(match.group(1)) if match else None
+
+
+def outline_heading(paragraph_properties: etree._Element | None) -> int | None:
+    """Map Word's zero-based outline level to Markdown's one-based headings."""
+    if paragraph_properties is None:
+        return None
+    outline = paragraph_properties.find(f"{W}outlineLvl")
+    if outline is None:
+        return None
+    try:
+        level = int(outline.get(f"{W}val", "")) + 1
+    except ValueError:
+        return None
+    return level if 1 <= level <= 6 else None
 
 
 def apply_markdown_emphasis(value: str, bold: bool, italic: bool) -> str:
@@ -194,12 +341,19 @@ def apply_markdown_emphasis(value: str, bold: bool, italic: bool) -> str:
     if not core:
         return value
     if bold and italic:
-        core = f"***{core}***"
+        # Adjacent bold and bold-italic Word runs otherwise concatenate into
+        # ambiguous star sequences such as `***c*****p**` in table headers.
+        core = f"<strong><em>{core}</em></strong>"
     elif bold:
         core = f"**{core}**"
     elif italic:
         core = f"*{core}*"
     return leading + core + trailing
+
+
+def heading_text(value: str) -> str:
+    """Headings already carry emphasis semantically, so avoid redundant markers."""
+    return value.replace("**", "").replace("*", "")
 
 
 def image_placeholder() -> str:
@@ -243,10 +397,10 @@ def convert_docx_to_md(source: Path, target: Path) -> Report:
             text = inline_markdown(child, report).strip()
             if not text:
                 continue
-            heading = style_heading(style)
+            heading = style_heading(style) or outline_heading(ppr)
             numpr = ppr.find(f"{W}numPr") if ppr is not None else None
             if heading:
-                output.append("#" * heading + " " + text)
+                output.append("#" * heading + " " + heading_text(text))
             elif numpr is not None:
                 num_id = numpr.find(f"{W}numId")
                 is_bullet = num_id is None or num_id.get(f"{W}val") in bullet_num_ids
@@ -263,10 +417,15 @@ def convert_docx_to_md(source: Path, target: Path) -> Report:
             if rows:
                 width = max(len(row) for row in rows)
                 rows = [row + [""] * (width - len(row)) for row in rows]
-                output.append("| " + " | ".join(rows[0]) + " |")
-                output.append("| " + " | ".join(["---"] * width) + " |")
-                output.extend("| " + " | ".join(row) + " |" for row in rows[1:])
-        elif tag in {"sectPr"}:
+                table_lines = [
+                    "| " + " | ".join(rows[0]) + " |",
+                    "| " + " | ".join(["---"] * width) + " |",
+                    *("| " + " | ".join(row) + " |" for row in rows[1:]),
+                ]
+                # Keep the rows within one output block.  The final join adds
+                # blank lines only *around* the table, as required by GFM.
+                output.append("\n".join(table_lines))
+        elif tag in {"sectPr", "bookmarkStart", "bookmarkEnd"}:
             continue
         else:
             report.add("unsupported DOCX block", f"Unsupported Word block <w:{tag}> was skipped.")
