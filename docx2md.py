@@ -8,6 +8,7 @@ for extracting Word equations and inserting native OMML equations.
 from __future__ import annotations
 
 import argparse
+import colorsys
 import re
 import sys
 from collections import Counter
@@ -34,6 +35,51 @@ M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 NS = {"w": W[1:-1], "m": M[1:-1], "a": A[1:-1], "wp": WP[1:-1]}
+
+
+WORD_HIGHLIGHT_RGB = {
+    "black": (0x00, 0x00, 0x00),
+    "blue": (0x00, 0x00, 0xFF),
+    "cyan": (0x00, 0xFF, 0xFF),
+    "darkBlue": (0x00, 0x00, 0x80),
+    "darkCyan": (0x00, 0x80, 0x80),
+    "darkGray": (0x80, 0x80, 0x80),
+    "darkGreen": (0x00, 0x80, 0x00),
+    "darkMagenta": (0x80, 0x00, 0x80),
+    "darkRed": (0x80, 0x00, 0x00),
+    "darkYellow": (0x80, 0x80, 0x00),
+    "green": (0x00, 0xFF, 0x00),
+    "lightGray": (0xC0, 0xC0, 0xC0),
+    "magenta": (0xFF, 0x00, 0xFF),
+    "red": (0xFF, 0x00, 0x00),
+    "white": (0xFF, 0xFF, 0xFF),
+    "yellow": (0xFF, 0xFF, 0x00),
+}
+WORD_HIGHLIGHT_CSS = {
+    name: "#{:02X}{:02X}{:02X}".format(*rgb)
+    for name, rgb in WORD_HIGHLIGHT_RGB.items()
+}
+# Word's pure green is visually harsh in Markdown previews. The data-color
+# attribute remains authoritative for round-tripping; this softer CSS color is
+# only the portable preview representation.
+WORD_HIGHLIGHT_CSS["green"] = "#90EE90"
+HIGHLIGHT_NAME_LOOKUP = {name.lower(): name for name in WORD_HIGHLIGHT_RGB}
+CSS_HIGHLIGHT_NAMES = {
+    "aqua": "cyan",
+    "cyan": "cyan",
+    "fuchsia": "magenta",
+    "lime": "green",
+    "navy": "darkBlue",
+    "olive": "darkYellow",
+    "pink": "magenta",
+    "purple": "darkMagenta",
+    "silver": "lightGray",
+    "teal": "darkCyan",
+}
+HTML_ATTRIBUTE = re.compile(
+    r"([:\w-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.DOTALL,
+)
 
 
 @dataclass
@@ -63,6 +109,85 @@ def text_of(node: etree._Element) -> str:
 
 def latex_escape_text(value: str) -> str:
     return value.replace("\\", r"\textbackslash{}").replace("{", r"\{").replace("}", r"\}")
+
+
+def _xml_boolean(properties: etree._Element | None, name: str) -> bool:
+    if properties is None:
+        return False
+    value = properties.find(f"{W}{name}")
+    return value is not None and value.get(f"{W}val", "1").lower() not in {"0", "false", "off", "none"}
+
+
+def _parse_css_rgb(value: str) -> tuple[int, int, int] | None:
+    value = value.strip().lower()
+    match = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6})", value)
+    if match:
+        digits = match.group(1)
+        if len(digits) == 3:
+            digits = "".join(char * 2 for char in digits)
+        return tuple(int(digits[index : index + 2], 16) for index in (0, 2, 4))
+    match = re.fullmatch(r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)", value)
+    if match:
+        rgb = tuple(int(component) for component in match.groups())
+        return rgb if all(0 <= component <= 255 for component in rgb) else None
+    return None
+
+
+def word_highlight_color(value: str | None, default: str | None = None) -> str | None:
+    """Map a Word name or CSS color to the nearest semantic Word highlight."""
+    if not value:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"none", "transparent", "initial", "inherit"}:
+        return None
+    if normalized in HIGHLIGHT_NAME_LOOKUP:
+        return HIGHLIGHT_NAME_LOOKUP[normalized]
+    if normalized in CSS_HIGHLIGHT_NAMES:
+        return CSS_HIGHLIGHT_NAMES[normalized]
+    rgb = _parse_css_rgb(normalized)
+    if rgb is None:
+        return default
+    red, green, blue = rgb
+    maximum, minimum = max(rgb), min(rgb)
+    if maximum - minimum < 20:
+        if maximum < 64:
+            return "black"
+        if maximum < 160:
+            return "darkGray"
+        if maximum < 232:
+            return "lightGray"
+        return "white"
+    hue = colorsys.rgb_to_hsv(red / 255, green / 255, blue / 255)[0] * 360
+    dark = maximum < 176
+    if hue < 30 or hue >= 345:
+        return "darkRed" if dark else "red"
+    if hue < 75:
+        return "darkYellow" if dark else "yellow"
+    if hue < 165:
+        return "darkGreen" if dark else "green"
+    if hue < 205:
+        return "darkCyan" if dark else "cyan"
+    if hue < 265:
+        return "darkBlue" if dark else "blue"
+    return "darkMagenta" if dark else "magenta"
+
+
+def _html_tag(value: str) -> tuple[bool, str, dict[str, str]] | None:
+    match = re.fullmatch(r"\s*<\s*(/?)\s*([A-Za-z][\w:-]*)(.*?)>\s*", value, re.DOTALL)
+    if not match:
+        return None
+    attributes: dict[str, str] = {}
+    for attr in HTML_ATTRIBUTE.finditer(match.group(3)):
+        attributes[attr.group(1).lower()] = next(group for group in attr.groups()[1:] if group is not None)
+    return bool(match.group(1)), match.group(2).lower(), attributes
+
+
+def _html_highlight(attributes: dict[str, str], default: str | None = None) -> str | None:
+    if "data-color" in attributes:
+        return word_highlight_color(attributes["data-color"], default)
+    style = attributes.get("style", "")
+    match = re.search(r"(?:background-color|background)\s*:\s*([^;]+)", style, re.IGNORECASE)
+    return word_highlight_color(match.group(1), default) if match else default
 
 
 def sequence_field_info(node: etree._Element) -> tuple[str, tuple[int, int] | None] | None:
@@ -255,12 +380,12 @@ def inline_markdown(node: etree._Element, report: Report) -> str:
     converter = OmmlToLatex(report)
 
     pending_value: list[str] = []
-    pending_style: tuple[bool, bool] | None = None
+    pending_style: tuple[bool, bool, str | None, str | None] | None = None
 
     def flush_text() -> None:
         nonlocal pending_style
         if pending_style is not None and pending_value:
-            pieces.append(apply_markdown_emphasis("".join(pending_value), *pending_style))
+            pieces.append(apply_markdown_format("".join(pending_value), *pending_style))
         pending_value.clear()
         pending_style = None
 
@@ -281,9 +406,15 @@ def inline_markdown(node: etree._Element, report: Report) -> str:
             if not value:
                 continue
             rpr = child.find(f"{W}rPr")
-            bold = rpr is not None and rpr.find(f"{W}b") is not None
-            italic = rpr is not None and rpr.find(f"{W}i") is not None
-            style = (bold, italic)
+            bold = _xml_boolean(rpr, "b")
+            italic = _xml_boolean(rpr, "i")
+            highlight_node = rpr.find(f"{W}highlight") if rpr is not None else None
+            highlight = word_highlight_color(highlight_node.get(f"{W}val")) if highlight_node is not None else None
+            vertical_node = rpr.find(f"{W}vertAlign") if rpr is not None else None
+            vertical = vertical_node.get(f"{W}val") if vertical_node is not None else None
+            if vertical not in {"subscript", "superscript"}:
+                vertical = None
+            style = (bold, italic, highlight, vertical)
             if pending_style is not None and pending_style != style:
                 flush_text()
             pending_style = style
@@ -329,7 +460,13 @@ def outline_heading(paragraph_properties: etree._Element | None) -> int | None:
     return level if 1 <= level <= 6 else None
 
 
-def apply_markdown_emphasis(value: str, bold: bool, italic: bool) -> str:
+def apply_markdown_format(
+    value: str,
+    bold: bool,
+    italic: bool,
+    highlight: str | None = None,
+    vertical: str | None = None,
+) -> str:
     """Keep whitespace outside Markdown emphasis delimiters.
 
     Word commonly stores a space at the start of an italic run. Wrapping that
@@ -340,6 +477,8 @@ def apply_markdown_emphasis(value: str, bold: bool, italic: bool) -> str:
     core = value.strip()
     if not core:
         return value
+    if vertical is None:
+        core = canonical_text_scripts(core)
     if bold and italic:
         # Adjacent bold and bold-italic Word runs otherwise concatenate into
         # ambiguous star sequences such as `***c*****p**` in table headers.
@@ -348,6 +487,13 @@ def apply_markdown_emphasis(value: str, bold: bool, italic: bool) -> str:
         core = f"**{core}**"
     elif italic:
         core = f"*{core}*"
+    if vertical == "subscript":
+        core = f"<sub>{core}</sub>"
+    elif vertical == "superscript":
+        core = f"<sup>{core}</sup>"
+    if highlight:
+        css_color = WORD_HIGHLIGHT_CSS[highlight]
+        core = f'<mark data-color="{highlight}" style="background-color: {css_color}">{core}</mark>'
     return leading + core + trailing
 
 
@@ -450,6 +596,8 @@ def _math_run(text: str, plain: bool = False) -> OxmlElement:
         run.append(props)
     t = OxmlElement("m:t")
     t.text = text
+    if text[:1].isspace() or text[-1:].isspace():
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     run.append(t)
     return run
 
@@ -558,6 +706,8 @@ class LatexToOmml:
                 raise ValueError("dangling backslash")
             char = self.source[self.i]
             self.i += 1
+            if char in {",", ";", ":", "!", " "}:
+                return [_math_run(" ", True)]
             return [_math_run(char, True)]
         name = match.group(0)
         self.i += len(name)
@@ -582,6 +732,8 @@ class LatexToOmml:
             return [_math_run(OPERATORS[name], True)]
         if name in {"sin", "cos", "tan", "log", "ln", "exp", "lim", "max", "min"}:
             return [_math_run(name, True)]
+        if name in {"thinspace", "medspace", "thickspace", "negthinspace"}:
+            return [_math_run(" ", True)]
         if name in {"left", "right"}:
             return []
         raise ValueError(f"unsupported LaTex macro \\{name}")
@@ -619,10 +771,47 @@ def unicode_math(value: str) -> str:
     value = re.sub(r"\\(?:mathrm|text|operatorname)\{([^{}]*)\}", r"\1", value)
     value = re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", value)
     value = re.sub(r"\\sqrt\{([^{}]*)\}", r"√(\1)", value)
+    value = re.sub(r"\\[,;:! ]", " ", value)
     return value.replace("{", "").replace("}", "")
 
 
 MATH_SPLIT = re.compile(r"(\$\$.*?\$\$|(?<!\\)\$(?!\$)(?:\\.|[^$\\])+?(?<!\\)\$)", re.DOTALL)
+TEXT_SCRIPT = re.compile(
+    r"(?<!\w)([^\W\d_])(?:_\{([^{}]+)\}|_([A-Za-z0-9∞])(?=\W|$)|\^\(([^()\n]+)\)|\^\{([^{}]+)\})"
+)
+
+
+def canonical_text_scripts(value: str) -> str:
+    pieces: list[str] = []
+    cursor = 0
+    for match in TEXT_SCRIPT.finditer(value):
+        pieces.append(value[cursor : match.start()])
+        pieces.append(match.group(1))
+        subscript = match.group(2) or match.group(3)
+        if subscript is not None:
+            pieces.append(f"<sub>{subscript}</sub>")
+        else:
+            pieces.append(f"<sup>{match.group(4) or match.group(5)}</sup>")
+        cursor = match.end()
+    pieces.append(value[cursor:])
+    return "".join(pieces)
+
+
+def _add_text_with_scripts(paragraph, value: str) -> None:
+    cursor = 0
+    for match in TEXT_SCRIPT.finditer(value):
+        if match.start() > cursor:
+            paragraph.add_run(value[cursor : match.start()])
+        paragraph.add_run(match.group(1))
+        subscript = match.group(2) or match.group(3)
+        run = paragraph.add_run(subscript or match.group(4) or match.group(5))
+        if subscript is not None:
+            run.font.subscript = True
+        else:
+            run.font.superscript = True
+        cursor = match.end()
+    if cursor < len(value):
+        paragraph.add_run(value[cursor:])
 
 
 def add_inline(paragraph, content: str, report: Report) -> None:
@@ -634,7 +823,7 @@ def add_inline(paragraph, content: str, report: Report) -> None:
         elif part.startswith("$") and part.endswith("$"):
             append_formula(paragraph, part[1:-1].strip(), False, report)
         else:
-            paragraph.add_run(part.replace("\\$", "$"))
+            _add_text_with_scripts(paragraph, part.replace("\\$", "$"))
 
 
 def add_inline_children(paragraph, children, report: Report) -> None:
@@ -655,30 +844,115 @@ def add_inline_children(paragraph, children, report: Report) -> None:
             continue
 
 
+def _set_run_highlight(run, color: str | None) -> None:
+    properties = run._r.get_or_add_rPr()
+    existing = properties.find(qn("w:highlight"))
+    if existing is not None:
+        properties.remove(existing)
+    if color:
+        highlight = OxmlElement("w:highlight")
+        highlight.set(qn("w:val"), color)
+        properties.append(highlight)
+
+
+def _format_run(run, *, bold: bool, italic: bool, highlight: str | None, vertical: str | None) -> None:
+    run.bold = bold or None
+    run.italic = italic or None
+    if vertical == "subscript":
+        run.font.subscript = True
+    elif vertical == "superscript":
+        run.font.superscript = True
+    _set_run_highlight(run, highlight)
+
+
 def add_markdown_inline(paragraph, children, report: Report) -> None:
-    bold = italic = False
-    for child in children or []:
+    children = children or []
+    state: dict[str, bool | str | None] = {
+        "bold": False,
+        "italic": False,
+        "highlight": None,
+        "vertical": None,
+    }
+    highlight_stack: list[str | None] = []
+    vertical_stack: list[str | None] = []
+    shorthand_markers = sum(
+        len(re.findall(r"(?<!\\)==", child.content))
+        for child in children
+        if child.type == "text"
+    )
+    shorthand_enabled = shorthand_markers >= 2 and shorthand_markers % 2 == 0
+    shorthand_highlight = False
+
+    def append_text(value: str, override_highlight: str | None = None) -> None:
+        if not value:
+            return
+        start = len(paragraph.runs)
+        add_inline(paragraph, value.replace("\n", " ").replace(r"\==", "=="), report)
+        highlight = override_highlight if override_highlight is not None else state["highlight"]
+        for run in paragraph.runs[start:]:
+            _format_run(
+                run,
+                bold=bool(state["bold"]),
+                italic=bool(state["italic"]),
+                highlight=highlight if isinstance(highlight, str) else None,
+                vertical=state["vertical"] if isinstance(state["vertical"], str) else None,
+            )
+
+    for child in children:
         if child.type == "text":
-            start = len(paragraph.runs)
-            add_inline(paragraph, child.content.replace("\n", " "), report)
-            for run in paragraph.runs[start:]:
-                run.bold, run.italic = bold or None, italic or None
+            if shorthand_enabled:
+                pieces = re.split(r"(?<!\\)==", child.content)
+                for index, piece in enumerate(pieces):
+                    append_text(piece, "yellow" if shorthand_highlight else None)
+                    if index < len(pieces) - 1:
+                        shorthand_highlight = not shorthand_highlight
+            else:
+                append_text(child.content)
         elif child.type == "code_inline":
             run = paragraph.add_run(child.content)
             run.font.name = "Consolas"
+            _format_run(
+                run,
+                bold=bool(state["bold"]),
+                italic=bool(state["italic"]),
+                highlight="yellow" if shorthand_highlight else (state["highlight"] if isinstance(state["highlight"], str) else None),
+                vertical=state["vertical"] if isinstance(state["vertical"], str) else None,
+            )
         elif child.type in {"softbreak", "hardbreak"}:
-            paragraph.add_run(" ")
+            append_text(" ", "yellow" if shorthand_highlight else None)
         elif child.type == "image":
-            paragraph.add_run(markdown_image_placeholder(child))
+            append_text(markdown_image_placeholder(child), "yellow" if shorthand_highlight else None)
             report.add("images omitted")
         elif child.type == "strong_open":
-            bold = True
+            state["bold"] = True
         elif child.type == "strong_close":
-            bold = False
+            state["bold"] = False
         elif child.type == "em_open":
-            italic = True
+            state["italic"] = True
         elif child.type == "em_close":
-            italic = False
+            state["italic"] = False
+        elif child.type == "html_inline":
+            tag = _html_tag(child.content)
+            if tag is None:
+                continue
+            closing, name, attributes = tag
+            if name in {"mark", "span"}:
+                if closing:
+                    if highlight_stack:
+                        state["highlight"] = highlight_stack.pop()
+                else:
+                    previous = state["highlight"] if isinstance(state["highlight"], str) else None
+                    highlight_stack.append(previous)
+                    default = "yellow" if name == "mark" else previous
+                    state["highlight"] = _html_highlight(attributes, default)
+            elif name in {"sub", "sup"}:
+                if closing:
+                    if vertical_stack:
+                        state["vertical"] = vertical_stack.pop()
+                else:
+                    previous = state["vertical"] if isinstance(state["vertical"], str) else None
+                    vertical_stack.append(previous)
+                    state["vertical"] = "subscript" if name == "sub" else "superscript"
         elif child.type in {"link_open", "link_close"}:
             continue
 
@@ -697,11 +971,32 @@ def markdown_image_placeholder(token) -> str:
 def convert_md_to_docx(source: Path, target: Path) -> Report:
     report = Report()
     markdown = source.read_text(encoding="utf-8")
-    # CommonMark does not define LaTex display delimiters.  Normalize them to
-    # fenced math before parsing, while leaving ordinary backslashes untouched.
+    # CommonMark does not define LaTeX \[...\] or \(...\) delimiters and
+    # otherwise consumes their backslashes as escapes. Normalize both forms
+    # before parsing so equations remain native OMML, including inside tables.
     markdown = re.sub(
         r"(?ms)^\\\[\s*\n(.*?)\n\\\]\s*$",
         lambda match: "```math\n" + match.group(1).strip() + "\n```",
+        markdown,
+    )
+    markdown = re.sub(
+        r"(?s)(?<!\\)\\\((.+?)(?<!\\)\\\)",
+        lambda match: "$" + match.group(1) + "$",
+        markdown,
+    )
+    # Backslash punctuation is consumed by CommonMark before the converter's
+    # math parser sees it. Protect TeX spacing commands with letter-only names.
+    markdown = MATH_SPLIT.sub(
+        lambda match: re.sub(
+            r"\\([,;:!])",
+            lambda spacing: {
+                ",": r"\thinspace ",
+                ";": r"\thickspace ",
+                ":": r"\medspace ",
+                "!": r"\negthinspace ",
+            }[spacing.group(1)],
+            match.group(0),
+        ),
         markdown,
     )
     tokens = MarkdownIt("commonmark", {"breaks": False}).enable("table").parse(markdown)
