@@ -11,6 +11,7 @@ import argparse
 import colorsys
 import re
 import sys
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,7 @@ from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 from lxml import etree
 from markdown_it import MarkdownIt
 
@@ -35,6 +37,36 @@ M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 NS = {"w": W[1:-1], "m": M[1:-1], "a": A[1:-1], "wp": WP[1:-1]}
+
+
+OMML_ACCENT_ALIASES = {
+    "acute": "\u0301",
+    "bar": "\u0304",
+    "breve": "\u0306",
+    "caron": "\u030c",
+    "check": "\u030c",
+    "circumflex": "\u0302",
+    "ddot": "\u0308",
+    "dot": "\u0307",
+    "grave": "\u0300",
+    "hat": "\u0302",
+    "ring": "\u030a",
+    "tilde": "\u0303",
+    "vec": "\u20d7",
+}
+OMML_ACCENT_LATEX = {
+    "\u0300": r"\grave",
+    "\u0301": r"\acute",
+    "\u0302": r"\hat",
+    "\u0303": r"\tilde",
+    "\u0304": r"\bar",
+    "\u0306": r"\breve",
+    "\u0307": r"\dot",
+    "\u0308": r"\ddot",
+    "\u030a": r"\mathring",
+    "\u030c": r"\check",
+    "\u20d7": r"\vec",
+}
 
 
 WORD_HIGHLIGHT_RGB = {
@@ -105,6 +137,28 @@ class Report:
 
 def text_of(node: etree._Element) -> str:
     return "".join(node.xpath(".//m:t/text()", namespaces=NS))
+
+
+def _is_simple_math_character(node: etree._Element, value: str) -> bool:
+    """Return whether an OMML expression is exactly one plain math character."""
+    if len(value) != 1 or unicodedata.combining(value) != 0:
+        return False
+    meaningful_children = [
+        child for child in node if not etree.QName(child).localname.endswith("Pr")
+    ]
+    return len(meaningful_children) == 1 and etree.QName(meaningful_children[0]).localname == "r"
+
+
+def _omml_accent_value(value: str) -> str:
+    return OMML_ACCENT_ALIASES.get(value, value)
+
+
+def _is_unicode_mark(value: str) -> bool:
+    return len(value) == 1 and unicodedata.category(value).startswith("M")
+
+
+def _accent_latex(value: str) -> str:
+    return OMML_ACCENT_LATEX.get(value, rf"\overset{{{latex_escape_text(value)}}}")
 
 
 def latex_escape_text(value: str) -> str:
@@ -296,7 +350,8 @@ class OmmlToLatex:
             degree = node.find(f"{M}deg")
             base = node.find(f"{M}e")
             inside = self.convert(base) if base is not None else ""
-            return rf"\sqrt[{self.convert(degree)}]{{{inside}}}" if degree is not None else rf"\sqrt{{{inside}}}"
+            has_degree = degree is not None and bool(self.convert(degree))
+            return rf"\sqrt[{self.convert(degree)}]{{{inside}}}" if has_degree else rf"\sqrt{{{inside}}}"
         if name == "nary":
             props = node.find(f"{M}naryPr")
             char = props.find(f"{M}chr") if props is not None else None
@@ -340,7 +395,33 @@ class OmmlToLatex:
         if name == "eqArr":
             rows = [self.convert(row) for row in node.findall(f"{M}e")]
             return r"\begin{aligned}" + r" \\ ".join(rows) + r"\end{aligned}"
-        if name in {"bar", "acc", "groupChr", "box", "borderBox", "phant"}:
+        if name == "acc":
+            body = node.find(f"{M}e")
+            if body is None:
+                return ""
+            value = self.convert(body)
+            properties = node.find(f"{M}accPr")
+            character = properties.find(f"{M}chr") if properties is not None else None
+            accent = _omml_accent_value(character.get(f"{M}val", "") if character is not None else "")
+            if not accent:
+                return value
+            if _is_simple_math_character(body, value) and _is_unicode_mark(accent):
+                return value + accent
+            return rf"{_accent_latex(accent)}{{{value}}}"
+        if name == "bar":
+            body = node.find(f"{M}e")
+            if body is None:
+                return ""
+            value = self.convert(body)
+            properties = node.find(f"{M}barPr")
+            position = properties.find(f"{M}pos") if properties is not None else None
+            is_bottom = position is not None and position.get(f"{M}val") == "bot"
+            mark = "\u0332" if is_bottom else "\u0304"
+            if _is_simple_math_character(body, value):
+                return value + mark
+            macro = r"\underline" if is_bottom else r"\bar"
+            return rf"{macro}{{{value}}}"
+        if name in {"groupChr", "box", "borderBox", "phant"}:
             body = node.find(f"{M}e")
             if body is not None:
                 return self.convert(body)
@@ -584,6 +665,30 @@ GREEK = {
     "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Pi": "Π", "Sigma": "Σ", "Phi": "Φ", "Omega": "Ω",
 }
 OPERATORS = {"times": "×", "cdot": "·", "pm": "±", "le": "≤", "ge": "≥", "neq": "≠", "approx": "≈", "in": "∈", "partial": "∂", "nabla": "∇", "sum": "∑", "prod": "∏", "int": "∫", "infty": "∞", "rightarrow": "→", "to": "→", "leftarrow": "←"}
+OPERATORS["propto"] = "∝"
+OPERATORS.update({"leq": "≤", "geq": "≥", "ne": "≠"})
+
+
+LATEX_ACCENTS = {
+    "acute": ("\u0301", "acc"),
+    "bar": ("\u0304", "acc"),
+    "breve": ("\u0306", "acc"),
+    "caron": ("\u030c", "acc"),
+    "check": ("\u030c", "acc"),
+    "circumflex": ("\u0302", "acc"),
+    "ddot": ("\u0308", "acc"),
+    "dot": ("\u0307", "acc"),
+    "grave": ("\u0300", "acc"),
+    "hat": ("\u0302", "acc"),
+    "mathring": ("\u030a", "acc"),
+    "overline": ("\u0304", "acc"),
+    "ring": ("\u030a", "acc"),
+    "tilde": ("\u0303", "acc"),
+    "vec": ("\u20d7", "acc"),
+    "underline": ("\u0332", "bar"),
+    "widehat": ("\u0302", "acc"),
+    "widetilde": ("\u0303", "acc"),
+}
 
 
 def _math_run(text: str, plain: bool = False) -> OxmlElement:
@@ -609,6 +714,28 @@ def _container(tag: str, children: list[OxmlElement]) -> OxmlElement:
     return node
 
 
+def _omml_accent_node(body: list[OxmlElement], character: str) -> OxmlElement:
+    node = OxmlElement("m:acc")
+    properties = OxmlElement("m:accPr")
+    accent = OxmlElement("m:chr")
+    accent.set(qn("m:val"), character)
+    properties.append(accent)
+    node.append(properties)
+    node.append(_container("m:e", body))
+    return node
+
+
+def _omml_bar_node(body: list[OxmlElement], position: str) -> OxmlElement:
+    node = OxmlElement("m:bar")
+    properties = OxmlElement("m:barPr")
+    bar_position = OxmlElement("m:pos")
+    bar_position.set(qn("m:val"), position)
+    properties.append(bar_position)
+    node.append(properties)
+    node.append(_container("m:e", body))
+    return node
+
+
 class LatexToOmml:
     """Conservative parser for a useful LaTeX equation subset.
 
@@ -630,6 +757,18 @@ class LatexToOmml:
         while self.i < len(self.source) and (stop is None or self.source[self.i] != stop):
             if self.source[self.i].isspace():
                 self.i += 1
+                continue
+            if self.source[self.i] in "_^":
+                marker = self.source[self.i]
+                self.i += 1
+                value = self._group_or_atom()
+                tag = "m:sSub" if marker == "_" else "m:sSup"
+                scripted = OxmlElement(tag)
+                scripted.append(_container("m:e", []))
+                scripted.append(
+                    _container("m:sub" if marker == "_" else "m:sup", self._plainify(value))
+                )
+                nodes.append(scripted)
                 continue
             atom = self._atom()
             sub = sup = None
@@ -720,9 +859,20 @@ class LatexToOmml:
         if name == "sqrt":
             body = self._required_group()
             radical = OxmlElement("m:rad")
+            radical_properties = OxmlElement("m:radPr")
+            degree_hide = OxmlElement("m:degHide")
+            degree_hide.set(qn("m:val"), "1")
+            radical_properties.append(degree_hide)
+            radical.append(radical_properties)
             radical.append(_container("m:deg", []))
             radical.append(_container("m:e", body))
             return [radical]
+        if name in LATEX_ACCENTS:
+            body = self._required_group()
+            character, node_type = LATEX_ACCENTS[name]
+            if node_type == "bar":
+                return [_omml_bar_node(body, "bot")]
+            return [_omml_accent_node(body, character)]
         if name in {"mathrm", "text", "operatorname"}:
             body = self._required_group()
             return self._plainify(body)
@@ -732,7 +882,7 @@ class LatexToOmml:
             return [_math_run(OPERATORS[name], True)]
         if name in {"sin", "cos", "tan", "log", "ln", "exp", "lim", "max", "min"}:
             return [_math_run(name, True)]
-        if name in {"thinspace", "medspace", "thickspace", "negthinspace"}:
+        if name in {"thinspace", "medspace", "thickspace", "negthinspace", "quad", "qquad"}:
             return [_math_run(" ", True)]
         if name in {"left", "right"}:
             return []
@@ -776,9 +926,21 @@ def unicode_math(value: str) -> str:
 
 
 MATH_SPLIT = re.compile(r"(\$\$.*?\$\$|(?<!\\)\$(?!\$)(?:\\.|[^$\\])+?(?<!\\)\$)", re.DOTALL)
+INLINE_MATH_TOKEN = re.compile(r"DOCX2MDMATH\d+END")
 TEXT_SCRIPT = re.compile(
     r"(?<!\w)([^\W\d_])(?:_\{([^{}]+)\}|_([A-Za-z0-9∞])(?=\W|$)|\^\(([^()\n]+)\)|\^\{([^{}]+)\})"
 )
+
+
+def protect_inline_math(value: str) -> tuple[str, dict[str, str]]:
+    protected: dict[str, str] = {}
+
+    def replace(match: re.Match[str]) -> str:
+        token = f"DOCX2MDMATH{len(protected)}END"
+        protected[token] = match.group(0)
+        return token
+
+    return MATH_SPLIT.sub(replace, value), protected
 
 
 def canonical_text_scripts(value: str) -> str:
@@ -814,10 +976,15 @@ def _add_text_with_scripts(paragraph, value: str) -> None:
         paragraph.add_run(value[cursor:])
 
 
-def add_inline(paragraph, content: str, report: Report) -> None:
-    for part in MATH_SPLIT.split(content):
+def add_inline(
+    paragraph,
+    content: str,
+    report: Report,
+    protected_math: dict[str, str] | None = None,
+) -> None:
+    def append_part(part: str) -> None:
         if not part:
-            continue
+            return
         if part.startswith("$$") and part.endswith("$$"):
             append_formula(paragraph, part[2:-2].strip(), False, report)
         elif part.startswith("$") and part.endswith("$"):
@@ -825,11 +992,22 @@ def add_inline(paragraph, content: str, report: Report) -> None:
         else:
             _add_text_with_scripts(paragraph, part.replace("\\$", "$"))
 
+    if not protected_math:
+        for part in MATH_SPLIT.split(content):
+            append_part(part)
+        return
+    cursor = 0
+    for match in INLINE_MATH_TOKEN.finditer(content):
+        append_part(content[cursor : match.start()])
+        append_part(protected_math.get(match.group(0), match.group(0)))
+        cursor = match.end()
+    append_part(content[cursor:])
 
-def add_inline_children(paragraph, children, report: Report) -> None:
+
+def add_inline_children(paragraph, children, report: Report, protected_math: dict[str, str] | None = None) -> None:
     for child in children or []:
         if child.type == "text":
-            add_inline(paragraph, child.content.replace("\n", " "), report)
+            add_inline(paragraph, child.content.replace("\n", " "), report, protected_math)
         elif child.type == "code_inline":
             run = paragraph.add_run(child.content)
             run.font.name = "Consolas"
@@ -865,7 +1043,12 @@ def _format_run(run, *, bold: bool, italic: bool, highlight: str | None, vertica
     _set_run_highlight(run, highlight)
 
 
-def add_markdown_inline(paragraph, children, report: Report) -> None:
+def add_markdown_inline(
+    paragraph,
+    children,
+    report: Report,
+    protected_math: dict[str, str] | None = None,
+) -> None:
     children = children or []
     state: dict[str, bool | str | None] = {
         "bold": False,
@@ -887,7 +1070,12 @@ def add_markdown_inline(paragraph, children, report: Report) -> None:
         if not value:
             return
         start = len(paragraph.runs)
-        add_inline(paragraph, value.replace("\n", " ").replace(r"\==", "=="), report)
+        add_inline(
+            paragraph,
+            value.replace("\n", " ").replace(r"\==", "=="),
+            report,
+            protected_math,
+        )
         highlight = override_highlight if override_highlight is not None else state["highlight"]
         for run in paragraph.runs[start:]:
             _format_run(
@@ -957,15 +1145,125 @@ def add_markdown_inline(paragraph, children, report: Report) -> None:
             continue
 
 
-def set_cell_text(cell, content: str, report: Report) -> None:
+def set_cell_text(cell, content: str, report: Report, protected_math: dict[str, str] | None = None) -> None:
     cell.text = ""
     inline = MarkdownIt("commonmark").parseInline(content)[0]
-    add_markdown_inline(cell.paragraphs[0], inline.children, report)
+    add_markdown_inline(cell.paragraphs[0], inline.children, report, protected_math)
 
 
 def markdown_image_placeholder(token) -> str:
     """Emit only the image source path; never inspect metadata or content."""
     return f"[Image omitted ({token.attrGet('src') or ''})]"
+
+
+def _configure_docx_styles(doc: Document) -> None:
+    section = doc.sections[0]
+    section.page_width = Inches(8.5)
+    section.page_height = Inches(11)
+    section.top_margin = Inches(1)
+    section.right_margin = Inches(1)
+    section.bottom_margin = Inches(1)
+    section.left_margin = Inches(1)
+    section.header_distance = Inches(0.492)
+    section.footer_distance = Inches(0.492)
+
+    normal = doc.styles["Normal"]
+    normal.font.name = "Calibri"
+    normal.font.size = Pt(11)
+    normal.paragraph_format.space_before = Pt(0)
+    normal.paragraph_format.space_after = Pt(6)
+    normal.paragraph_format.line_spacing = 1.25
+
+    heading_tokens = {
+        "Heading 1": (16, "2E74B5", 18, 10),
+        "Heading 2": (13, "2E74B5", 14, 7),
+        "Heading 3": (12, "1F4D78", 10, 5),
+    }
+    for name, (size, color, before, after) in heading_tokens.items():
+        style = doc.styles[name]
+        style.font.name = "Calibri"
+        style.font.size = Pt(size)
+        style.font.color.rgb = RGBColor.from_string(color)
+        style.paragraph_format.space_before = Pt(before)
+        style.paragraph_format.space_after = Pt(after)
+        style.paragraph_format.line_spacing = 1.25
+
+    for name in ("List Bullet", "List Number"):
+        style = doc.styles[name]
+        style.font.name = "Calibri"
+        style.font.size = Pt(11)
+        style.paragraph_format.left_indent = Inches(0.375)
+        style.paragraph_format.first_line_indent = Inches(-0.188)
+        style.paragraph_format.space_after = Pt(4)
+        style.paragraph_format.line_spacing = 1.25
+
+
+def _set_table_geometry(table) -> None:
+    width = 9360
+    column_count = len(table.columns)
+    base, remainder = divmod(width, column_count)
+    widths = [base + (1 if index < remainder else 0) for index in range(column_count)]
+    table.autofit = False
+
+    table_properties = table._tbl.tblPr
+    table_width = table_properties.find(qn("w:tblW"))
+    if table_width is None:
+        table_width = OxmlElement("w:tblW")
+        table_properties.insert(0, table_width)
+    table_width.set(qn("w:type"), "dxa")
+    table_width.set(qn("w:w"), str(width))
+
+    table_indent = table_properties.find(qn("w:tblInd"))
+    if table_indent is None:
+        table_indent = OxmlElement("w:tblInd")
+        table_properties.append(table_indent)
+    table_indent.set(qn("w:type"), "dxa")
+    table_indent.set(qn("w:w"), "120")
+
+    layout = table_properties.find(qn("w:tblLayout"))
+    if layout is None:
+        layout = OxmlElement("w:tblLayout")
+        table_properties.append(layout)
+    layout.set(qn("w:type"), "fixed")
+
+    cell_margins = table_properties.find(qn("w:tblCellMar"))
+    if cell_margins is None:
+        cell_margins = OxmlElement("w:tblCellMar")
+        table_properties.append(cell_margins)
+    for side, value in (("top", 80), ("bottom", 80), ("start", 120), ("end", 120)):
+        margin = cell_margins.find(qn(f"w:{side}"))
+        if margin is None:
+            margin = OxmlElement(f"w:{side}")
+            cell_margins.append(margin)
+        margin.set(qn("w:w"), str(value))
+        margin.set(qn("w:type"), "dxa")
+
+    grid = table._tbl.tblGrid
+    for child in list(grid):
+        grid.remove(child)
+    for value in widths:
+        column = OxmlElement("w:gridCol")
+        column.set(qn("w:w"), str(value))
+        grid.append(column)
+
+    for row_index, row in enumerate(table.rows):
+        if row_index == 0:
+            row_properties = row._tr.get_or_add_trPr()
+            header = OxmlElement("w:tblHeader")
+            header.set(qn("w:val"), "true")
+            row_properties.append(header)
+        for column_index, cell in enumerate(row.cells):
+            cell_properties = cell._tc.get_or_add_tcPr()
+            cell_width = cell_properties.find(qn("w:tcW"))
+            if cell_width is None:
+                cell_width = OxmlElement("w:tcW")
+                cell_properties.insert(0, cell_width)
+            cell_width.set(qn("w:type"), "dxa")
+            cell_width.set(qn("w:w"), str(widths[column_index]))
+            if row_index == 0:
+                shading = OxmlElement("w:shd")
+                shading.set(qn("w:fill"), "E8EEF5")
+                cell_properties.append(shading)
 
 
 def convert_md_to_docx(source: Path, target: Path) -> Report:
@@ -999,13 +1297,10 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
         ),
         markdown,
     )
+    markdown, protected_math = protect_inline_math(markdown)
     tokens = MarkdownIt("commonmark", {"breaks": False}).enable("table").parse(markdown)
     doc = Document()
-    normal = doc.styles["Normal"]
-    normal.font.name, normal.font.size = "Calibri", None
-    for name, size in [("Heading 1", 16), ("Heading 2", 14), ("Heading 3", 12)]:
-        doc.styles[name].font.name = "Calibri"
-        doc.styles[name].font.size = None
+    _configure_docx_styles(doc)
     i = 0
     list_style: str | None = None
     while i < len(tokens):
@@ -1014,13 +1309,13 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
             level = int(token.tag[1])
             inline = tokens[i + 1]
             paragraph = doc.add_paragraph(style=f"Heading {min(level, 3)}")
-            add_markdown_inline(paragraph, inline.children, report)
+            add_markdown_inline(paragraph, inline.children, report, protected_math)
             i += 3
             continue
         if token.type == "paragraph_open":
             inline = tokens[i + 1]
             paragraph = doc.add_paragraph(style=list_style) if list_style else doc.add_paragraph()
-            add_markdown_inline(paragraph, inline.children, report)
+            add_markdown_inline(paragraph, inline.children, report, protected_math)
             i += 3
             continue
         if token.type == "bullet_list_open":
@@ -1055,9 +1350,15 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
                 width = max(len(row) for row in rows)
                 table = doc.add_table(rows=len(rows), cols=width)
                 table.style = "Table Grid"
+                _set_table_geometry(table)
                 for row_idx, row in enumerate(rows):
                     for col_idx in range(width):
-                        set_cell_text(table.cell(row_idx, col_idx), row[col_idx] if col_idx < len(row) else "", report)
+                        set_cell_text(
+                            table.cell(row_idx, col_idx),
+                            row[col_idx] if col_idx < len(row) else "",
+                            report,
+                            protected_math,
+                        )
             i = end + 1
             continue
         i += 1

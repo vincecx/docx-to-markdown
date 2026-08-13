@@ -14,12 +14,12 @@ uv sync
 
 ```bash
 # The direction and same-name output are inferred from the input suffix.
-uv run python docx2md.py LP.docx       # writes LP.md
-uv run python docx2md.py ANALYSIS.md   # writes ANALYSIS.docx
+uv run python docx2md.py example_docx.docx  # writes example_docx.md
+uv run python docx2md.py example_md.md      # writes example_md.docx
 
 # An explicit direction and/or destination remains available.
-uv run python docx2md.py to-md LP.docx LP.md
-uv run python docx2md.py to-docx ANALYSIS.md ANALYSIS.docx
+uv run python docx2md.py to-md example_docx.docx example_docx.md
+uv run python docx2md.py to-docx example_md.md example_md.docx
 ```
 
 The script reports every Markdown formula that it could not safely express as
@@ -28,7 +28,7 @@ instead of silently changing its meaning.
 
 ## Reversible inline formatting
 
-- Word highlight colors are written with both a round-trip color name and
+- Word highlight colors preserve their original Word name and also include
   portable preview CSS, for example `<mark data-color="green"
   style="background-color: #90EE90">...</mark>`. Markdown input also accepts
   `==yellow==`, plain `<mark>...</mark>`, and
@@ -48,10 +48,14 @@ instead of silently changing its meaning.
   their visible text.
 - DOCX-to-Markdown converts common Word equation constructs (fractions,
   roots, scripts, limits, delimiters, matrices, accents and n-ary operators)
-  to LaTeX-like Markdown. Unrecognized OMML is emitted as a clearly marked
-  Unicode-math fallback and counted in the conversion report.
+  to LaTeX-like Markdown. Accents on one plain character use Unicode combining
+  marks; accents on multi-character or structured expressions use LaTeX such
+  as `\tilde{xy}` or `\bar{x_{i}}`. Unrecognized OMML is emitted as a clearly
+  marked Unicode-math fallback and counted in the conversion report.
 - Markdown-to-DOCX natively supports normal symbols, Greek commands,
   `\\frac`, `\\sqrt`, `\\mathrm`, `\\text`, subscripts, superscripts, and
-  parenthesized/braced grouping. Other LaTeX macros fall back to Unicode text.
+  parenthesized/braced grouping, plus common accent commands such as
+  `\\tilde`, `\\dot`, `\\bar`, and `\\underline`. Other LaTeX macros fall back
+  to Unicode text.
 - Source line wrapping and Markdown hard breaks do not become Word manual line
   breaks; Markdown paragraphs remain Word paragraphs.

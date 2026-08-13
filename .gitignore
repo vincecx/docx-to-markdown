@@ -6,3 +6,5 @@ __pycache__/
 *.md
 *.docx
 !README.md
+!example_md.md
+!example_docx.docx
