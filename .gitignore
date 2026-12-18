@@ -2,7 +2,7 @@
 .deps/
 __pycache__/
 *.py[cod]
-~$*.docx
+*.assets/
 *.md
 *.docx
 !README.md

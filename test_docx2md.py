@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
+from docx import Document
 from docx.shared import Inches, Twips
 from lxml import etree
 
-from docx2md import LatexToOmml, NS, W, OmmlToLatex, Report, convert_docx_to_md, convert_md_to_docx
+from docx2md import (
+    LatexToOmml, NS, W, OmmlToLatex, Report, convert_docx_to_md, convert_md_to_docx,
+    insert_emf_picture, read_picture,
+)
 
 
 ROOT = Path(__file__).parent
@@ -23,6 +29,21 @@ def document_xml(path: Path) -> etree._Element:
 def embedded_pictures(path: Path) -> list[bytes]:
     with ZipFile(path) as archive:
         return [archive.read(name) for name in archive.namelist() if name.startswith("word/media/")]
+
+
+def rectangle_emf() -> bytes:
+    rectangle = struct.pack("<II4i", 43, 24, 10, 10, 90, 40)
+    end = struct.pack("<5I", 14, 20, 0, 0, 20)
+    header = struct.pack(
+        "<II8iIIIIHHIII4i",
+        1, 88,                   # Header record type and size
+        0, 0, 100, 50,           # Device bounds in pixels
+        0, 0, 2540, 1270,        # Frame in hundredths of a millimeter
+        0x464D4520, 0x10000, 88 + len(rectangle) + len(end), 3,
+        1, 0, 0, 0, 0,           # Handle count and optional description/palette fields
+        100, 50, 25, 12,         # Reference device dimensions in pixels and millimeters
+    )
+    return header + rectangle + end
 
 
 def highlight_values(root: etree._Element) -> list[str]:
@@ -244,6 +265,55 @@ class RoundTripTests(unittest.TestCase):
             text = "".join(root.xpath("//w:t/text()", namespaces=NS))
             self.assertEqual(text.count("[Image omitted ("), 3)
             self.assertIn("Keep this caption.", text)
+
+    def test_direct_emf_image_uses_native_word_part(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            original = rectangle_emf()
+            (work / "rectangle.emf").write_bytes(original)
+            markdown = work / "direct.md"
+            markdown.write_text("![Rectangle](rectangle.emf)\n", encoding="utf-8")
+            docx = work / "direct.docx"
+            self.assertEqual(convert_md_to_docx(markdown, docx).counts, {})
+            self.assertEqual(embedded_pictures(docx), [original])
+            root = document_xml(docx)
+            self.assertEqual(root.xpath("//wp:docPr/@descr", namespaces=NS), ["Rectangle"])
+            self.assertEqual(root.xpath("//wp:extent/@cx", namespaces=NS), [str(Inches(1))])
+
+    @unittest.skipUnless(sys.platform == "win32", "EMF previews use Windows GDI+")
+    def test_emf_preview_restores_original_and_respects_an_edited_png(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            original = rectangle_emf()
+            source = work / "source.docx"
+            document = Document()
+            inline = insert_emf_picture(document.add_paragraph(), original, (Inches(2), Inches(1)), Inches(6))
+            inline.docPr.set("descr", "Rectangle")
+            document.save(source)
+
+            markdown = work / "figure.md"
+            self.assertEqual(convert_docx_to_md(source, markdown).counts, {})
+            assets = work / "figure.assets"
+            preview, = assets.glob("*.png")
+            companion, = assets.glob("*.emf")
+            self.assertEqual(companion.read_bytes(), original)
+            image = read_picture(preview.read_bytes())
+            self.assertEqual((image.px_width, image.px_height, image.horz_dpi, image.vert_dpi), (600, 300, 300, 300))
+            self.assertIn(f"![Rectangle](figure.assets/{preview.name})", markdown.read_text(encoding="utf-8"))
+
+            roundtrip = work / "roundtrip.docx"
+            self.assertEqual(convert_md_to_docx(markdown, roundtrip).counts, {})
+            self.assertEqual(embedded_pictures(roundtrip), [original])
+            root = document_xml(roundtrip)
+            self.assertEqual(root.xpath("//wp:docPr/@descr", namespaces=NS), ["Rectangle"])
+            self.assertEqual(root.xpath("//wp:extent/@cx", namespaces=NS), [str(Inches(2))])
+
+            replacement = EXAMPLE_PICTURE.read_bytes()
+            preview.write_bytes(replacement)
+            report = convert_md_to_docx(markdown, roundtrip)
+            self.assertEqual(report.counts, {"EMF previews used in Word": 1})
+            self.assertIn("PNG preview has changed", report.notes[0])
+            self.assertEqual(embedded_pictures(roundtrip), [replacement])
 
     @unittest.skipUnless((ROOT / "author_response_letter_test.docx").is_file(), "author DOCX document is absent")
     def test_author_docx_round_trip_preserves_highlights_scripts_and_table_math(self) -> None:

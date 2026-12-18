@@ -8,9 +8,14 @@ for extracting Word equations and inserting native OMML equations.
 from __future__ import annotations
 
 import argparse
+import base64
 import colorsys
+import json
+import os
 import posixpath
 import re
+import struct
+import subprocess
 import sys
 import unicodedata
 from collections import Counter
@@ -31,9 +36,13 @@ if LOCAL_DEPS.is_dir():
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.image.image import Image
+from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Inches, Pt, RGBColor, Twips
+from docx.oxml.shape import CT_Inline
+from docx.parts.image import ImagePart
+from docx.shared import Emu, Inches, Pt, RGBColor, Twips
 from lxml import etree
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -48,6 +57,8 @@ V = "{urn:schemas-microsoft-com:vml}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 NS = {"w": W[1:-1], "m": M[1:-1], "a": A[1:-1], "wp": WP[1:-1]}
 IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg"}
+EMF_PREVIEW_DPI = 300
+EMF_PREVIEW_NAME = re.compile(r"emf-[0-9a-f]{64}\.png")
 TABLE_SIDE_MARGIN_TWIPS = 120
 
 
@@ -483,6 +494,85 @@ def read_picture(data: bytes) -> Image:
     return image
 
 
+def emf_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 88 or data[:4] != b"\x01\x00\x00\x00" or data[40:44] != b" EMF":
+        raise ValueError("not a readable EMF header")
+    left, top, right, bottom = struct.unpack_from("<4i", data, 24)
+    # EMF frame coordinates are in hundredths of a millimeter.
+    width, height = (right - left) * 360, (bottom - top) * 360
+    if min(width, height) <= 0:
+        raise ValueError("invalid EMF frame dimensions")
+    return width, height
+
+
+def render_emf_preview(data: bytes, dimensions: tuple[int, int]) -> bytes:
+    if sys.platform != "win32":
+        raise ValueError("EMF preview generation requires Windows GDI+")
+    width, height = (max(1, round(Emu(value).inches * EMF_PREVIEW_DPI)) for value in dimensions)
+    # Use binary pipes so paths and image bytes never become part of the command.
+    command = f"$width = {width}\n$height = {height}\n$dpi = {EMF_PREVIEW_DPI}\n" + r"""
+$ErrorActionPreference = 'Stop'
+try {
+    Add-Type -AssemblyName System.Drawing
+    $source = [System.IO.MemoryStream]::new()
+    [Console]::OpenStandardInput().CopyTo($source)
+    $source.Position = 0
+    $image = [System.Drawing.Imaging.Metafile]::new($source)
+    $canvas = [System.Drawing.Bitmap]::new($width, $height)
+    $canvas.SetResolution($dpi, $dpi)
+    $graphics = [System.Drawing.Graphics]::FromImage($canvas)
+    $graphics.Clear([System.Drawing.Color]::White)
+    $graphics.DrawImage($image, 0, 0, $width, $height)
+    $png = [System.IO.MemoryStream]::new()
+    $canvas.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+    $png.Position = 0
+    $png.CopyTo([Console]::OpenStandardOutput())
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+} finally {
+    if ($graphics) { $graphics.Dispose() }
+    if ($canvas) { $canvas.Dispose() }
+    if ($image) { $image.Dispose() }
+    if ($source) { $source.Dispose() }
+    if ($png) { $png.Dispose() }
+}
+"""
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            input=data, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("Windows GDI+ preview timed out") from error
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip()
+        raise ValueError(f"Windows GDI+ preview failed ({message or result.returncode})")
+    preview = read_picture(result.stdout)
+    if (preview.content_type != "image/png" or (preview.px_width, preview.px_height) != (width, height)
+            or (preview.horz_dpi, preview.vert_dpi) != (EMF_PREVIEW_DPI, EMF_PREVIEW_DPI)):
+        raise ValueError("Windows GDI+ returned an invalid 300 dpi PNG preview")
+    return result.stdout
+
+
+def write_picture_asset(path: Path, data: bytes) -> None:
+    path.parent.mkdir(exist_ok=True)
+    if path.is_file() and path.read_bytes() == data:
+        return
+    # Publish a complete file even if another conversion uses the same directory.
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            output.write(data)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class DocxPictures:
     def __init__(self, archive: ZipFile, target: Path, report: Report) -> None:
         self.archive = archive
@@ -496,7 +586,7 @@ class DocxPictures:
             rel.get("Id"): rel for rel in relationships
             if rel.get("Type", "").endswith("/image")
         }
-        self.paths: dict[str, str] = {}
+        self.paths: dict[tuple[str, tuple[int, int] | None], str] = {}
 
     def markdown(self, drawing: etree._Element) -> str:
         blip = drawing.find(f".//{A}blip")
@@ -518,36 +608,54 @@ class DocxPictures:
                 raise ValueError("missing image relationship")
             if rel.get("TargetMode", "Internal") != "Internal":
                 raise ValueError("external image link")
-            if relationship_id not in self.paths:
-                self.paths[relationship_id] = self.extract(source)
+            dimensions = None
+            if Path(unquote(urlsplit(source).path)).suffix.lower() == ".emf":
+                extent = drawing.find(f"./*/{WP}extent")
+                if extent is not None:
+                    width, height = int(extent.get("cx", 0)), int(extent.get("cy", 0))
+                    if min(width, height) > 0:
+                        dimensions = (width, height)
+            key = (relationship_id, dimensions)
+            if key not in self.paths:
+                self.paths[key] = self.extract(source, dimensions)
         except (BadZipFile, KeyError, OSError, ValueError) as error:
             self.report.add("images omitted", f"DOCX image {source or relationship_id or '(drawing)'}: {error}")
             return "[Image omitted]"
 
         # Entities keep literal alt text intact in headings, tables and math preprocessing.
         alt = re.sub(r"[\[\]\\`*_&<>|~$]", lambda match: f"&#{ord(match[0])};", " ".join(alt.splitlines()))
-        return f"![{alt}]({self.paths[relationship_id]})"
+        return f"![{alt}]({self.paths[key]})"
 
-    def extract(self, source: str) -> str:
+    def extract(self, source: str, dimensions: tuple[int, int] | None) -> str:
         part = unquote(urlsplit(source).path)
         member = posixpath.normpath(part.lstrip("/") if part.startswith("/") else f"word/{part}")
         data = self.archive.read(member)
-        image = read_picture(data)
-        filename = f"image-{sha256(data).hexdigest()}{IMAGE_EXTENSIONS[image.content_type]}"
-        self.directory.mkdir(exist_ok=True)
-        path = self.directory / filename
-        if not path.is_file() or path.read_bytes() != data:
-            # Publish a complete file even if another conversion uses the same directory.
-            temporary = None
+        digest = sha256(data).hexdigest()
+        if Path(member).suffix.lower() == ".emf" or data[40:44] == b" EMF":
+            frame = emf_dimensions(data)
+            filename = f"image-{digest}.emf"
+            write_picture_asset(self.directory / filename, data)
             try:
-                with NamedTemporaryFile(dir=self.directory, delete=False) as output:
-                    temporary = Path(output.name)
-                    output.write(data)
-                temporary.replace(path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
+                filename = self.write_emf_preview(data, digest, dimensions or frame)
+            except (OSError, ValueError) as error:
+                self.report.add("EMF previews unavailable", f"DOCX image {source}: {error}")
+        else:
+            image = read_picture(data)
+            filename = f"image-{digest}{IMAGE_EXTENSIONS[image.content_type]}"
+            write_picture_asset(self.directory / filename, data)
         return quote(f"{self.directory.name}/{filename}")
+
+    def write_emf_preview(self, data: bytes, original_hash: str, dimensions: tuple[int, int]) -> str:
+        preview = render_emf_preview(data, dimensions)
+        metadata = json.dumps({
+            "original_sha256": original_hash,
+            "preview_sha256": sha256(preview).hexdigest(),
+            "display_emu": dimensions,
+        }, indent=2).encode("utf-8") + b"\n"
+        path = self.directory / f"emf-{sha256(metadata).hexdigest()}.png"
+        write_picture_asset(path.with_suffix(".json"), metadata)
+        write_picture_asset(path, preview)
+        return path.name
 
 
 def inline_markdown(node: etree._Element, report: Report, pictures: DocxPictures) -> str:
@@ -1111,7 +1219,44 @@ def image_alt_text(children: list[Token] | None) -> str:
     return "".join(parts)
 
 
-def insert_markdown_picture(paragraph, source: str, alt: str, directory: Path, max_width: int) -> None:
+def read_emf_companion(path: Path, preview: bytes) -> tuple[bytes, tuple[int, int]]:
+    metadata = path.with_suffix(".json").read_bytes()
+    if path.stem != f"emf-{sha256(metadata).hexdigest()}":
+        raise ValueError("EMF preview metadata has changed")
+    record = json.loads(metadata)
+    if not isinstance(record, dict) or record.get("preview_sha256") != sha256(preview).hexdigest():
+        raise ValueError("the PNG preview has changed")
+    original_hash = record.get("original_sha256")
+    dimensions = record.get("display_emu")
+    if (not isinstance(original_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", original_hash)
+            or not isinstance(dimensions, list) or len(dimensions) != 2
+            or any(type(value) is not int or value <= 0 for value in dimensions)):
+        raise ValueError("invalid EMF preview metadata")
+    original = path.with_name(f"image-{original_hash}.emf").read_bytes()
+    if sha256(original).hexdigest() != original_hash:
+        raise ValueError("the original EMF has changed")
+    emf_dimensions(original)
+    return original, (dimensions[0], dimensions[1])
+
+
+def insert_emf_picture(paragraph, data: bytes, dimensions: tuple[int, int], max_width: int) -> CT_Inline:
+    # python-docx does not parse EMF. Use a native OOXML image part and DrawingML picture.
+    partname = PackURI(f"/word/media/image-{sha256(data).hexdigest()}.emf")
+    pictures = paragraph.part.package.image_parts
+    part = next((picture for picture in pictures if picture.partname == partname), None)
+    if part is None:
+        part = ImagePart(partname, CT.X_EMF, data)
+        pictures.append(part)
+    rel_id = paragraph.part.relate_to(part, RT.IMAGE)
+    native_width, native_height = dimensions
+    width = min(native_width, max_width)
+    height = max(1, round(native_height * width / native_width))
+    inline = CT_Inline.new_pic_inline(paragraph.part.next_id, rel_id, part.filename, Emu(width), Emu(height))
+    paragraph.add_run()._r.add_drawing(inline)
+    return inline
+
+
+def insert_markdown_picture(paragraph, source: str, alt: str, directory: Path, max_width: int, report: Report) -> None:
     url = urlsplit(source)
     path = unquote(url.path)
     # A drive-letter path on Windows also has a scheme according to urlsplit.
@@ -1123,11 +1268,24 @@ def insert_markdown_picture(paragraph, source: str, alt: str, directory: Path, m
         raise ValueError("network image paths are not supported")
     if not path:
         raise ValueError("missing image path")
-    image = read_picture((directory / path).read_bytes())
-    width, height = image.scaled_dimensions(min(image.width, max_width))
-    picture = paragraph.add_run().add_picture(BytesIO(image.blob), width, max(1, height))
+    file = directory / path
+    data = file.read_bytes()
+    inline = None
+    if file.suffix.lower() == ".emf" or data[40:44] == b" EMF":
+        inline = insert_emf_picture(paragraph, data, emf_dimensions(data), max_width)
+    elif EMF_PREVIEW_NAME.fullmatch(file.name):
+        try:
+            original, dimensions = read_emf_companion(file, data)
+        except (OSError, ValueError) as error:
+            report.add("EMF previews used in Word", f"Markdown image {source}: {error}")
+        else:
+            inline = insert_emf_picture(paragraph, original, dimensions, max_width)
+    if inline is None:
+        image = read_picture(data)
+        width, height = image.scaled_dimensions(min(image.width, max_width))
+        inline = paragraph.add_run().add_picture(BytesIO(image.blob), width, max(1, height))._inline
     if alt:
-        picture._inline.docPr.set("descr", alt)
+        inline.docPr.set("descr", alt)
 
 
 def _set_run_highlight(run, color: str | None) -> None:
@@ -1227,7 +1385,7 @@ def add_markdown_inline(
                 lambda match: protected_math.get(match[0], match[0]), image_alt_text(child.children)
             )
             try:
-                insert_markdown_picture(paragraph, source, alt, image_directory, image_width)
+                insert_markdown_picture(paragraph, source, alt, image_directory, image_width, report)
             except (OSError, ValueError) as error:
                 paragraph.add_run(f"[Image omitted ({source})]")
                 report.add("images omitted", f"Markdown image {source or '(empty path)'}: {error}")

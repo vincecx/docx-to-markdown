@@ -28,19 +28,29 @@ instead of silently changing its meaning.
 
 ## Images
 
-- DOCX → Markdown copies embedded PNG and JPEG pictures from the document body
-  to a sibling `<output-name>.assets/` directory and links to them with
-  `![alt](relative/path)`. Keep the directory with the Markdown file when sharing
-  it. Repeated images share a file, and floating pictures appear at their anchors.
-- Markdown → DOCX embeds local PNG and JPEG images from standard Markdown image
-  syntax. Relative paths are evaluated from the source Markdown file. Images
-  that exceed the text or table cell width are scaled proportionally, and the
-  output DOCX contains the image data.
-- Alternative text is preserved in both directions. Captions remain ordinary
-  text. Markdown uses the image's intrinsic size, with exact Word display sizes,
-  cropping, and text wrapping outside the supported round trip.
-- A missing, unreadable, or unsupported picture produces an image placeholder
-  and a conversion report entry. Remote images are outside the supported scope.
+DOCX → Markdown exports embedded PNG, JPEG, and EMF pictures from the document
+body to a sibling `<output-name>.assets/` directory. Markdown uses standard
+`![alt](relative/path)` links. Repeated pictures share assets, and floating
+pictures appear at their anchors.
+
+On Windows, each exported EMF has a **300 dpi PNG preview** rendered with GDI+
+at its Word display size. The Markdown link points to the PNG. The assets
+directory holds the original `.emf`, the preview, and a JSON file that links the
+pair. Keep the entire directory with the Markdown file to preserve the EMF
+round trip. When preview generation is unavailable or fails, Markdown links
+directly to the original EMF and the conversion report explains the fallback.
+
+Markdown → DOCX embeds local PNG, JPEG, and EMF files. Relative paths are
+resolved from the source Markdown file. For an EMF preview with matching
+metadata and original files, the script embeds the original EMF using its
+recorded display size. If the PNG has been replaced or the original or its
+metadata is missing or altered, the script embeds the PNG and reports the
+fallback. Images wider than the paragraph or table cell are scaled proportionally.
+
+Both directions preserve alternative text, and captions remain ordinary text.
+Word cropping and text wrapping are outside the round trip. Missing, unreadable,
+or unsupported images result in placeholders and conversion report entries.
+Image links accept local files.
 
 ## Reversible inline formatting
 
