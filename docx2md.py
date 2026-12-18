@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert technical manuscripts between DOCX and Markdown without images.
+"""Convert technical manuscripts between DOCX and Markdown.
 
 The implementation uses OOXML where python-docx has no high-level API, notably
 for extracting Word equations and inserting native OMML equations.
@@ -9,13 +9,18 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import posixpath
 import re
 import sys
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
-from zipfile import ZipFile
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote, unquote, urlsplit
+from zipfile import BadZipFile, ZipFile
 
 # The parser is intentionally installed with `uv pip --target .deps` so this
 # script continues to use the desktop app's authoritative document runtime.
@@ -25,18 +30,25 @@ if LOCAL_DEPS.is_dir():
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
+from docx.image.image import Image
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Inches, Pt, RGBColor, Twips
 from lxml import etree
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+V = "{urn:schemas-microsoft-com:vml}"
+MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 NS = {"w": W[1:-1], "m": M[1:-1], "a": A[1:-1], "wp": WP[1:-1]}
+IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg"}
+TABLE_SIDE_MARGIN_TWIPS = 120
 
 
 OMML_ACCENT_ALIASES = {
@@ -456,7 +468,89 @@ def display_math_markdown(node: etree._Element, converter: OmmlToLatex) -> str:
     return f"\n$$\n{latex}\n$$\n"
 
 
-def inline_markdown(node: etree._Element, report: Report) -> str:
+def read_picture(data: bytes) -> Image:
+    """Parse headers with python-docx, which can raise on malformed image data."""
+    try:
+        image = Image.from_blob(data)
+    except Exception as error:
+        raise ValueError("not a readable PNG or JPEG") from error
+    if image.content_type not in IMAGE_EXTENSIONS:
+        raise ValueError(f"unsupported image format ({image.content_type})")
+    if min(image.px_width, image.px_height, image.horz_dpi, image.vert_dpi) <= 0:
+        raise ValueError("invalid image dimensions or resolution")
+    if min(image.width, image.height) <= 0:
+        raise ValueError("invalid physical image size")
+    return image
+
+
+class DocxPictures:
+    def __init__(self, archive: ZipFile, target: Path, report: Report) -> None:
+        self.archive = archive
+        self.directory = target.with_name(f"{target.stem}.assets")
+        self.report = report
+        try:
+            relationships = etree.fromstring(archive.read("word/_rels/document.xml.rels"))
+        except KeyError:
+            relationships = []
+        self.relationships = {
+            rel.get("Id"): rel for rel in relationships
+            if rel.get("Type", "").endswith("/image")
+        }
+        self.paths: dict[str, str] = {}
+
+    def markdown(self, drawing: etree._Element) -> str:
+        blip = drawing.find(f".//{A}blip")
+        properties = drawing.find(f"./*/{WP}docPr")
+        alt = properties.get("descr", "") if properties is not None else ""
+        relationship_id = None
+        if blip is not None:
+            relationship_id = blip.get(f"{R}embed") or blip.get(f"{R}link")
+        elif drawing.tag == f"{W}pict":
+            image_data = drawing.find(f".//{V}imagedata")
+            if image_data is not None:
+                relationship_id = image_data.get(f"{R}id")
+                alt = image_data.getparent().get("alt", "")
+
+        rel = self.relationships.get(relationship_id)
+        source = rel.get("Target", "") if rel is not None else ""
+        try:
+            if not source:
+                raise ValueError("missing image relationship")
+            if rel.get("TargetMode", "Internal") != "Internal":
+                raise ValueError("external image link")
+            if relationship_id not in self.paths:
+                self.paths[relationship_id] = self.extract(source)
+        except (BadZipFile, KeyError, OSError, ValueError) as error:
+            self.report.add("images omitted", f"DOCX image {source or relationship_id or '(drawing)'}: {error}")
+            return "[Image omitted]"
+
+        # Entities keep literal alt text intact in headings, tables and math preprocessing.
+        alt = re.sub(r"[\[\]\\`*_&<>|~$]", lambda match: f"&#{ord(match[0])};", " ".join(alt.splitlines()))
+        return f"![{alt}]({self.paths[relationship_id]})"
+
+    def extract(self, source: str) -> str:
+        part = unquote(urlsplit(source).path)
+        member = posixpath.normpath(part.lstrip("/") if part.startswith("/") else f"word/{part}")
+        data = self.archive.read(member)
+        image = read_picture(data)
+        filename = f"image-{sha256(data).hexdigest()}{IMAGE_EXTENSIONS[image.content_type]}"
+        self.directory.mkdir(exist_ok=True)
+        path = self.directory / filename
+        if not path.is_file() or path.read_bytes() != data:
+            # Publish a complete file even if another conversion uses the same directory.
+            temporary = None
+            try:
+                with NamedTemporaryFile(dir=self.directory, delete=False) as output:
+                    temporary = Path(output.name)
+                    output.write(data)
+                temporary.replace(path)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        return quote(f"{self.directory.name}/{filename}")
+
+
+def inline_markdown(node: etree._Element, report: Report, pictures: DocxPictures) -> str:
     pieces: list[str] = []
     converter = OmmlToLatex(report)
 
@@ -473,19 +567,6 @@ def inline_markdown(node: etree._Element, report: Report) -> str:
     for child in node:
         tag = etree.QName(child).localname
         if tag == "r":
-            parts: list[str] = []
-            for run_child in child:
-                run_tag = etree.QName(run_child).localname
-                if run_tag == "t":
-                    parts.append(run_child.text or "")
-                elif run_tag in {"tab", "br", "cr"}:
-                    parts.append(" ")
-                elif run_tag == "drawing":
-                    parts.append(image_placeholder())
-                    report.add("images omitted")
-            value = "".join(parts)
-            if not value:
-                continue
             rpr = child.find(f"{W}rPr")
             bold = _xml_boolean(rpr, "b")
             italic = _xml_boolean(rpr, "i")
@@ -496,30 +577,43 @@ def inline_markdown(node: etree._Element, report: Report) -> str:
             if vertical not in {"subscript", "superscript"}:
                 vertical = None
             style = (bold, italic, highlight, vertical)
-            if pending_style is not None and pending_style != style:
-                flush_text()
-            pending_style = style
-            pending_value.append(value)
+            for run_child in child:
+                if run_child.tag in {f"{W}drawing", f"{W}pict", f"{MC}AlternateContent"}:
+                    flush_text()
+                    pieces.append(render_word_picture(run_child, report, pictures))
+                elif run_child.tag in {f"{W}t", f"{W}tab", f"{W}br", f"{W}cr"}:
+                    value = (run_child.text or "") if run_child.tag == f"{W}t" else " "
+                    if value:
+                        if pending_style is not None and pending_style != style:
+                            flush_text()
+                        pending_style = style
+                        pending_value.append(value)
         elif tag == "hyperlink":
             flush_text()
-            pieces.append(inline_markdown(child, report))
+            pieces.append(inline_markdown(child, report, pictures))
         elif tag == "oMath":
             flush_text()
             pieces.append(f"${converter.convert(child)}$")
         elif tag == "oMathPara":
             flush_text()
             pieces.append(display_math_markdown(child, converter))
-        elif tag == "drawing":
+        elif tag in {"drawing", "pict", "AlternateContent"}:
             flush_text()
-            pieces.append(image_placeholder())
-            report.add("images omitted")
+            pieces.append(render_word_picture(child, report, pictures))
         elif tag in {"bookmarkStart", "bookmarkEnd", "proofErr", "fldChar", "instrText", "commentRangeStart", "commentRangeEnd"}:
             continue
         else:
             flush_text()
-            pieces.append(inline_markdown(child, report))
+            pieces.append(inline_markdown(child, report, pictures))
     flush_text()
     return "".join(pieces)
+
+
+def render_word_picture(node: etree._Element, report: Report, pictures: DocxPictures) -> str:
+    if node.tag == f"{MC}AlternateContent":
+        # Choice and Fallback describe the same content. Render a single branch.
+        return inline_markdown(node[0], report, pictures) if len(node) else ""
+    return pictures.markdown(node)
 
 
 def style_heading(style: str) -> int | None:
@@ -583,33 +677,34 @@ def heading_text(value: str) -> str:
     return value.replace("**", "").replace("*", "")
 
 
-def image_placeholder() -> str:
-    return "[Image omitted]"
-
-
 def convert_docx_to_md(source: Path, target: Path) -> Report:
-    report = Report()
     with ZipFile(source) as archive:
-        root = etree.fromstring(archive.read("word/document.xml"))
-        style_names: dict[str, str] = {}
-        if "word/styles.xml" in archive.namelist():
-            styles = etree.fromstring(archive.read("word/styles.xml"))
-            for style in styles.findall(f"{W}style"):
-                name = style.find(f"{W}name")
-                if name is not None:
-                    style_names[style.get(f"{W}styleId", "")] = name.get(f"{W}val", "")
-        bullet_num_ids: set[str] = set()
-        if "word/numbering.xml" in archive.namelist():
-            numbering = etree.fromstring(archive.read("word/numbering.xml"))
-            abstract_for_num = {
-                n.get(f"{W}numId"): n.find(f"{W}abstractNumId").get(f"{W}val")
-                for n in numbering.findall(f"{W}num") if n.find(f"{W}abstractNumId") is not None
-            }
-            for num_id, abstract_id in abstract_for_num.items():
-                abstract = next((a for a in numbering.findall(f"{W}abstractNum") if a.get(f"{W}abstractNumId") == abstract_id), None)
-                lvl_text = abstract.find(f"{W}lvl/{W}lvlText") if abstract is not None else None
-                if lvl_text is not None and not (lvl_text.get(f"{W}val") or "").startswith("%"):
-                    bullet_num_ids.add(num_id)
+        return _write_markdown(archive, target)
+
+
+def _write_markdown(archive: ZipFile, target: Path) -> Report:
+    report = Report()
+    pictures = DocxPictures(archive, target, report)
+    root = etree.fromstring(archive.read("word/document.xml"))
+    style_names: dict[str, str] = {}
+    if "word/styles.xml" in archive.namelist():
+        styles = etree.fromstring(archive.read("word/styles.xml"))
+        for style in styles.findall(f"{W}style"):
+            name = style.find(f"{W}name")
+            if name is not None:
+                style_names[style.get(f"{W}styleId", "")] = name.get(f"{W}val", "")
+    bullet_num_ids: set[str] = set()
+    if "word/numbering.xml" in archive.namelist():
+        numbering = etree.fromstring(archive.read("word/numbering.xml"))
+        abstract_for_num = {
+            n.get(f"{W}numId"): n.find(f"{W}abstractNumId").get(f"{W}val")
+            for n in numbering.findall(f"{W}num") if n.find(f"{W}abstractNumId") is not None
+        }
+        for num_id, abstract_id in abstract_for_num.items():
+            abstract = next((a for a in numbering.findall(f"{W}abstractNum") if a.get(f"{W}abstractNumId") == abstract_id), None)
+            lvl_text = abstract.find(f"{W}lvl/{W}lvlText") if abstract is not None else None
+            if lvl_text is not None and not (lvl_text.get(f"{W}val") or "").startswith("%"):
+                bullet_num_ids.add(num_id)
     body = root.find(f"{W}body")
     if body is None:
         raise ValueError("DOCX has no document body")
@@ -621,7 +716,7 @@ def convert_docx_to_md(source: Path, target: Path) -> Report:
             style_node = ppr.find(f"{W}pStyle") if ppr is not None else None
             style_id = style_node.get(f"{W}val", "") if style_node is not None else ""
             style = style_names.get(style_id, style_id)
-            text = inline_markdown(child, report).strip()
+            text = inline_markdown(child, report, pictures).strip()
             if not text:
                 continue
             heading = style_heading(style) or outline_heading(ppr)
@@ -639,7 +734,7 @@ def convert_docx_to_md(source: Path, target: Path) -> Report:
             for tr in child.findall(f"{W}tr"):
                 cells = []
                 for tc in tr.findall(f"{W}tc"):
-                    cells.append(" ".join(inline_markdown(p, report).strip() for p in tc.findall(f"{W}p")).replace("|", r"\|"))
+                    cells.append(" ".join(inline_markdown(p, report, pictures).strip() for p in tc.findall(f"{W}p")).replace("|", r"\|"))
                 rows.append(cells)
             if rows:
                 width = max(len(row) for row in rows)
@@ -1004,22 +1099,35 @@ def add_inline(
     append_part(content[cursor:])
 
 
-def add_inline_children(paragraph, children, report: Report, protected_math: dict[str, str] | None = None) -> None:
+def image_alt_text(children: list[Token] | None) -> str:
+    parts: list[str] = []
     for child in children or []:
-        if child.type == "text":
-            add_inline(paragraph, child.content.replace("\n", " "), report, protected_math)
-        elif child.type == "code_inline":
-            run = paragraph.add_run(child.content)
-            run.font.name = "Consolas"
-        elif child.type == "softbreak" or child.type == "hardbreak":
-            paragraph.add_run(" ")
+        if child.type in {"text", "text_special", "code_inline"}:
+            parts.append(child.content)
+        elif child.type in {"softbreak", "hardbreak"}:
+            parts.append(" ")
         elif child.type == "image":
-            paragraph.add_run(markdown_image_placeholder(child))
-            report.add("images omitted")
-        elif child.type in {"em", "strong"}:
-            # markdown-it represents the delimiters as tokens, so recurse through
-            # a small state machine below instead of treating them as literal text.
-            continue
+            parts.append(image_alt_text(child.children))
+    return "".join(parts)
+
+
+def insert_markdown_picture(paragraph, source: str, alt: str, directory: Path, max_width: int) -> None:
+    url = urlsplit(source)
+    path = unquote(url.path)
+    # A drive-letter path on Windows also has a scheme according to urlsplit.
+    if len(url.scheme) == 1 and Path(f"{url.scheme}:{path}").is_absolute():
+        path = f"{url.scheme}:{path}"
+    elif url.scheme or url.netloc:
+        raise ValueError("only local image paths are supported")
+    if path.replace("\\", "/").startswith("//"):
+        raise ValueError("network image paths are not supported")
+    if not path:
+        raise ValueError("missing image path")
+    image = read_picture((directory / path).read_bytes())
+    width, height = image.scaled_dimensions(min(image.width, max_width))
+    picture = paragraph.add_run().add_picture(BytesIO(image.blob), width, max(1, height))
+    if alt:
+        picture._inline.docPr.set("descr", alt)
 
 
 def _set_run_highlight(run, color: str | None) -> None:
@@ -1045,9 +1153,12 @@ def _format_run(run, *, bold: bool, italic: bool, highlight: str | None, vertica
 
 def add_markdown_inline(
     paragraph,
-    children,
+    children: list[Token] | None,
     report: Report,
-    protected_math: dict[str, str] | None = None,
+    protected_math: dict[str, str],
+    *,
+    image_directory: Path,
+    image_width: int,
 ) -> None:
     children = children or []
     state: dict[str, bool | str | None] = {
@@ -1109,8 +1220,17 @@ def add_markdown_inline(
         elif child.type in {"softbreak", "hardbreak"}:
             append_text(" ", "yellow" if shorthand_highlight else None)
         elif child.type == "image":
-            append_text(markdown_image_placeholder(child), "yellow" if shorthand_highlight else None)
-            report.add("images omitted")
+            source = INLINE_MATH_TOKEN.sub(
+                lambda match: protected_math.get(match[0], match[0]), child.attrGet("src") or ""
+            )
+            alt = INLINE_MATH_TOKEN.sub(
+                lambda match: protected_math.get(match[0], match[0]), image_alt_text(child.children)
+            )
+            try:
+                insert_markdown_picture(paragraph, source, alt, image_directory, image_width)
+            except (OSError, ValueError) as error:
+                paragraph.add_run(f"[Image omitted ({source})]")
+                report.add("images omitted", f"Markdown image {source or '(empty path)'}: {error}")
         elif child.type == "strong_open":
             state["bold"] = True
         elif child.type == "strong_close":
@@ -1143,17 +1263,6 @@ def add_markdown_inline(
                     state["vertical"] = "subscript" if name == "sub" else "superscript"
         elif child.type in {"link_open", "link_close"}:
             continue
-
-
-def set_cell_text(cell, content: str, report: Report, protected_math: dict[str, str] | None = None) -> None:
-    cell.text = ""
-    inline = MarkdownIt("commonmark").parseInline(content)[0]
-    add_markdown_inline(cell.paragraphs[0], inline.children, report, protected_math)
-
-
-def markdown_image_placeholder(token) -> str:
-    """Emit only the image source path; never inspect metadata or content."""
-    return f"[Image omitted ({token.attrGet('src') or ''})]"
 
 
 def _configure_docx_styles(doc: Document) -> None:
@@ -1230,7 +1339,7 @@ def _set_table_geometry(table) -> None:
     if cell_margins is None:
         cell_margins = OxmlElement("w:tblCellMar")
         table_properties.append(cell_margins)
-    for side, value in (("top", 80), ("bottom", 80), ("start", 120), ("end", 120)):
+    for side, value in (("top", 80), ("bottom", 80), ("start", TABLE_SIDE_MARGIN_TWIPS), ("end", TABLE_SIDE_MARGIN_TWIPS)):
         margin = cell_margins.find(qn(f"w:{side}"))
         if margin is None:
             margin = OxmlElement(f"w:{side}")
@@ -1301,6 +1410,8 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
     tokens = MarkdownIt("commonmark", {"breaks": False}).enable("table").parse(markdown)
     doc = Document()
     _configure_docx_styles(doc)
+    section = doc.sections[0]
+    page_text_width = section.page_width - section.left_margin - section.right_margin
     i = 0
     list_style: str | None = None
     while i < len(tokens):
@@ -1309,13 +1420,19 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
             level = int(token.tag[1])
             inline = tokens[i + 1]
             paragraph = doc.add_paragraph(style=f"Heading {min(level, 3)}")
-            add_markdown_inline(paragraph, inline.children, report, protected_math)
+            add_markdown_inline(
+                paragraph, inline.children, report, protected_math,
+                image_directory=source.parent, image_width=page_text_width,
+            )
             i += 3
             continue
         if token.type == "paragraph_open":
             inline = tokens[i + 1]
             paragraph = doc.add_paragraph(style=list_style) if list_style else doc.add_paragraph()
-            add_markdown_inline(paragraph, inline.children, report, protected_math)
+            add_markdown_inline(
+                paragraph, inline.children, report, protected_math,
+                image_directory=source.parent, image_width=page_text_width,
+            )
             i += 3
             continue
         if token.type == "bullet_list_open":
@@ -1337,13 +1454,13 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
             list_style = None
         elif token.type == "table_open":
             end = next(j for j in range(i, len(tokens)) if tokens[j].type == "table_close")
-            rows: list[list[str]] = []
-            current: list[str] | None = None
+            rows: list[list[Token]] = []
+            current: list[Token] | None = None
             for table_token in tokens[i:end]:
                 if table_token.type == "tr_open":
                     current = []
                 elif table_token.type == "inline" and current is not None:
-                    current.append(table_token.content)
+                    current.append(table_token)
                 elif table_token.type == "tr_close" and current is not None:
                     rows.append(current)
             if rows:
@@ -1352,12 +1469,12 @@ def convert_md_to_docx(source: Path, target: Path) -> Report:
                 table.style = "Table Grid"
                 _set_table_geometry(table)
                 for row_idx, row in enumerate(rows):
-                    for col_idx in range(width):
-                        set_cell_text(
-                            table.cell(row_idx, col_idx),
-                            row[col_idx] if col_idx < len(row) else "",
-                            report,
-                            protected_math,
+                    for col_idx, inline in enumerate(row):
+                        cell = table.cell(row_idx, col_idx)
+                        cell_text_width = max(1, cell.width - 2 * Twips(TABLE_SIDE_MARGIN_TWIPS))
+                        add_markdown_inline(
+                            cell.paragraphs[0], inline.children, report, protected_math,
+                            image_directory=source.parent, image_width=cell_text_width,
                         )
             i = end + 1
             continue

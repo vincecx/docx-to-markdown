@@ -5,17 +5,24 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
+from docx.shared import Inches, Twips
 from lxml import etree
 
 from docx2md import LatexToOmml, NS, W, OmmlToLatex, Report, convert_docx_to_md, convert_md_to_docx
 
 
 ROOT = Path(__file__).parent
+EXAMPLE_PICTURE = ROOT / "assets" / "example-figure.png"
 
 
 def document_xml(path: Path) -> etree._Element:
     with ZipFile(path) as archive:
         return etree.fromstring(archive.read("word/document.xml"))
+
+
+def embedded_pictures(path: Path) -> list[bytes]:
+    with ZipFile(path) as archive:
+        return [archive.read(name) for name in archive.namelist() if name.startswith("word/media/")]
 
 
 def highlight_values(root: etree._Element) -> list[str]:
@@ -155,23 +162,88 @@ class RoundTripTests(unittest.TestCase):
 
             report = convert_md_to_docx(ROOT / "example_md.md", docx)
             self.assertNotIn("formula Unicode fallback", report.counts)
+            self.assertEqual(report.counts["images omitted"], 0)
+            self.assertEqual(embedded_pictures(docx), [EXAMPLE_PICTURE.read_bytes()])
             convert_docx_to_md(docx, markdown)
             value = markdown.read_text(encoding="utf-8")
+            self.assertIn("![Example figure](example_roundtrip.assets/", value)
             self.assertIn("$w\u0303_{i}$", value)
             self.assertIn("$\\tilde{xy}$", value)
             self.assertIn("$\\dot{\\frac{a}{b}}$", value)
             self.assertIn("$\\bar{x+y}$", value)
 
     @unittest.skipUnless((ROOT / "example_docx.docx").is_file(), "example DOCX document is absent")
-    def test_example_docx_images_remain_omitted_during_conversion(self) -> None:
+    def test_example_docx_picture_survives_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            markdown = Path(directory) / "example.md"
+            work = Path(directory)
+            original = ROOT / "example_docx.docx"
+            markdown = work / "example.md"
+            roundtrip = work / "example.docx"
+            report = convert_docx_to_md(original, markdown)
+            self.assertEqual(report.counts["images omitted"], 0)
+            assets = list((work / "example.assets").glob("*.png"))
+            self.assertEqual([asset.read_bytes() for asset in assets], embedded_pictures(original))
+            self.assertIn(f"![](example.assets/{assets[0].name})", markdown.read_text(encoding="utf-8"))
+            report = convert_md_to_docx(markdown, roundtrip)
+            self.assertEqual(report.counts["images omitted"], 0)
+            self.assertEqual(embedded_pictures(roundtrip), embedded_pictures(original))
 
-            report = convert_docx_to_md(ROOT / "example_docx.docx", markdown)
-            value = markdown.read_text(encoding="utf-8")
-            self.assertEqual(report.counts["images omitted"], 1)
-            self.assertIn("[Image omitted]", value)
-            self.assertNotIn("example-figure.png", value)
+    def test_repeated_picture_in_text_and_table_preserves_alt_and_fits(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            images = work / "图片 folder"
+            images.mkdir()
+            (images / "示意 图.png").write_bytes(EXAMPLE_PICTURE.read_bytes())
+            source = work / "source.md"
+            source.write_text(
+                "Before ![**图** `A`][figure] after.\n\n"
+                "| Figure | Note |\n| --- | --- |\n"
+                "| ![图 &#124; &#42; &#91;x&#93; $T$][figure] | Caption |\n\n"
+                "[figure]: <图片 folder/示意 图.png>\n",
+                encoding="utf-8",
+            )
+            output = work / "output"
+            output.mkdir()
+            docx = output / "picture.docx"
+            convert_md_to_docx(source, docx)
+            root = document_xml(docx)
+            self.assertEqual(root.xpath("//wp:docPr/@descr", namespaces=NS), ["图 A", "图 | * [x] $T$"])
+            self.assertEqual(embedded_pictures(docx), [EXAMPLE_PICTURE.read_bytes()])
+            paragraph = root.xpath("//w:body/w:p[1]/w:r/*[self::w:t or self::w:drawing]", namespaces=NS)
+            self.assertEqual([node.tag for node in paragraph], [f"{W}t", f"{W}drawing", f"{W}t"])
+            extents = root.xpath("//wp:extent", namespaces=NS)
+            self.assertEqual(int(extents[0].get("cx")), Inches(6.5))
+            self.assertEqual(int(extents[1].get("cx")), Twips(4680 - 240))
+            for extent in extents:
+                self.assertAlmostEqual(int(extent.get("cx")) / int(extent.get("cy")), 659 / 110, places=4)
+
+            markdown = output / "往返 copy.md"
+            convert_docx_to_md(docx, markdown)
+            self.assertEqual(len(list((output / "往返 copy.assets").glob("*.png"))), 1)
+            self.assertEqual(markdown.read_text(encoding="utf-8").count("%E5%BE%80%E8%BF%94%20copy.assets/"), 2)
+            roundtrip = output / "roundtrip.docx"
+            self.assertEqual(convert_md_to_docx(markdown, roundtrip).counts["images omitted"], 0)
+            self.assertEqual(document_xml(roundtrip).xpath("//wp:docPr/@descr", namespaces=NS), ["图 A", "图 | * [x] $T$"])
+
+    def test_unavailable_markdown_pictures_report_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "corrupt.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            markdown = work / "unavailable.md"
+            markdown.write_text(
+                "![missing](absent.png) ![broken](corrupt.png) ![remote](https://example.test/image.png)\n"
+                "\nKeep this caption.\n",
+                encoding="utf-8",
+            )
+            docx = work / "unavailable.docx"
+            report = convert_md_to_docx(markdown, docx)
+            self.assertEqual(report.counts["images omitted"], 3)
+            self.assertIn("not a readable PNG or JPEG", report.notes[1])
+            self.assertIn("only local image paths are supported", report.notes[2])
+            root = document_xml(docx)
+            text = "".join(root.xpath("//w:t/text()", namespaces=NS))
+            self.assertEqual(text.count("[Image omitted ("), 3)
+            self.assertIn("Keep this caption.", text)
 
     @unittest.skipUnless((ROOT / "author_response_letter_test.docx").is_file(), "author DOCX document is absent")
     def test_author_docx_round_trip_preserves_highlights_scripts_and_table_math(self) -> None:

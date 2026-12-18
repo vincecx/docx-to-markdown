@@ -59,12 +59,9 @@ unit expression.
 | Structured bar | $\bar{x_{g}}$ | - | LaTeX |
 | Fraction | $\frac{(F_{g}+F_{a})}{\pi R_{c}^{2}}$ | 0.20 | Pa |
 
-## Image and reference placeholders
+## Image example
 
-Images are intentionally omitted by the converter but their captions remain
-ordinary text.
-
-![Example figure intentionally omitted](assets/example-figure.png)
+![Example figure](assets/example-figure.png)
 
 Figure 1. Averaged heat influx rate $\bar{q}_{in}$ during local sensible
 heating at $x_{g,1}=15\,\mathrm{mol\%}$.

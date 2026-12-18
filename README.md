@@ -26,6 +26,22 @@ The script reports every Markdown formula that it could not safely express as
 a native Word equation. Such a formula is written as Cambria Math Unicode text
 instead of silently changing its meaning.
 
+## Images
+
+- DOCX → Markdown copies embedded PNG and JPEG pictures from the document body
+  to a sibling `<output-name>.assets/` directory and links to them with
+  `![alt](relative/path)`. Keep the directory with the Markdown file when sharing
+  it. Repeated images share a file, and floating pictures appear at their anchors.
+- Markdown → DOCX embeds local PNG and JPEG images from standard Markdown image
+  syntax. Relative paths are evaluated from the source Markdown file. Images
+  that exceed the text or table cell width are scaled proportionally, and the
+  output DOCX contains the image data.
+- Alternative text is preserved in both directions. Captions remain ordinary
+  text. Markdown uses the image's intrinsic size, with exact Word display sizes,
+  cropping, and text wrapping outside the supported round trip.
+- A missing, unreadable, or unsupported picture produces an image placeholder
+  and a conversion report entry. Remote images are outside the supported scope.
+
 ## Reversible inline formatting
 
 - Word highlight colors preserve their original Word name and also include
@@ -41,8 +57,6 @@ instead of silently changing its meaning.
 
 ## Intentional fidelity limits
 
-- Images are never copied. DOCX images become `[Image omitted]`; Markdown
-  images become `[Image omitted (image-path)]`. Captions remain ordinary text.
 - DOCX comments, tracked changes, headers/footers, page layout, text boxes,
   and EndNote field metadata are not preserved. EndNote citations retain only
   their visible text.
